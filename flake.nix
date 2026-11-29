@@ -58,6 +58,7 @@
             stdenv
             pkgsStatic
             cacert
+            gitMinimal
             rust-jemalloc-sys
             ;
           craneLib = (inputs.crane.mkLib pkgs).overrideToolchain (p: p.rustToolchain);
@@ -81,6 +82,7 @@
             inherit src;
             strictDeps = true;
             nativeBuildInputs = [ cacert ];
+            nativeCheckInputs = [ gitMinimal ];
             buildInputs = [ rust-jemalloc-sys ];
             VERGEN_GIT_SHA = self.rev or "dirty";
           };

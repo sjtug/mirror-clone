@@ -2,6 +2,7 @@ use crate::conda::CondaConfig;
 use crate::crates_io::CratesIo as CratesIoConfig;
 use crate::dart::Dart;
 use crate::file_backend::FileBackend;
+use crate::flathub::Flathub as FlathubConfig;
 use crate::ghcup::Ghcup as GhcupConfig;
 use crate::github_release::GitHubRelease;
 use crate::gradle::Gradle;
@@ -46,6 +47,8 @@ pub enum Source {
         about = "Metadata-only PyPA Simple Repository index"
     )]
     SimpleRepository(SimpleRepositoryConfig),
+    #[structopt(about = "Flathub OSTree popular packages pre-cacher")]
+    Flathub(FlathubConfig),
 }
 
 #[derive(Debug)]
@@ -88,7 +91,7 @@ pub struct S3CliConfig {
     pub s3_buffer_path: Option<String>,
     #[structopt(
         long,
-        help = "Prefix hint mode, to accelerate scanning: 'pypi' shards by /00../ff, 'conda' by channel/platform/file-name prefixes"
+        help = "Prefix hint mode, to accelerate scanning: 'pypi' shards by /00../ff, 'conda' by channel/platform/file-name prefixes, 'crates' by first crate-name character"
     )]
     pub s3_prefix_hint_mode: Option<String>,
     #[structopt(long, help = "Max keys to list at a time", default_value = "1000")]

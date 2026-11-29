@@ -75,6 +75,120 @@ impl SnapshotStorage<SnapshotMeta> for FileBackend {
         .map_err(|err| Error::ProcessError(format!("error while scanning: {:?}", err)))?
     }
 
+    async fn snapshot_keys(
+        &mut self,
+        keys: &[String],
+        mission: Mission,
+        _config: &SnapshotConfig,
+    ) -> Result<Vec<SnapshotMeta>> {
+        let logger = mission.logger;
+        let progress = mission.progress;
+
+        info!(
+            logger,
+            "checking {} target keys in local storage...",
+            keys.len()
+        );
+
+        let base_path = std::path::PathBuf::from(&self.base_path);
+        let keys = keys.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let mut snapshot = Vec::new();
+            for key in keys {
+                let full_path = base_path.join(&key);
+                match std::fs::metadata(&full_path) {
+                    Ok(metadata) if metadata.is_file() => {
+                        let mtime = FileTime::from_last_modification_time(&metadata);
+                        progress.set_message(&key);
+                        snapshot.push(SnapshotMeta {
+                            key,
+                            size: Some(metadata.len()),
+                            last_modified: Some(mtime.unix_seconds() as u64),
+                            ..Default::default()
+                        });
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Err(Error::StorageError(format!(
+                            "file backend fails to stat {}: {:?}",
+                            full_path.display(),
+                            err
+                        )));
+                    }
+                }
+            }
+            Ok::<_, Error>(snapshot)
+        })
+        .await
+        .map_err(|err| Error::ProcessError(format!("error while checking keys: {:?}", err)))?
+    }
+
+    async fn snapshot_prefixes(
+        &mut self,
+        prefixes: &[String],
+        mission: Mission,
+        _config: &SnapshotConfig,
+    ) -> Result<Vec<SnapshotMeta>> {
+        let logger = mission.logger;
+        let progress = mission.progress;
+
+        info!(
+            logger,
+            "scanning {} target prefixes in local storage...",
+            prefixes.len()
+        );
+
+        let base_path = std::path::PathBuf::from(&self.base_path);
+        let prefixes = prefixes.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let Ok(canonical_base) = base_path.canonicalize() else {
+                return Ok::<_, Error>(Vec::new());
+            };
+            let mut snapshot = Vec::new();
+            for prefix in prefixes {
+                let trimmed = prefix.trim_end_matches('/');
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let target_dir = canonical_base.join(trimmed);
+                if !target_dir.exists() {
+                    continue;
+                }
+                for entry in WalkDir::new(&target_dir) {
+                    let entry = entry.map_err(|err| {
+                        Error::StorageError(format!("error while scanning prefix: {:?}", err))
+                    })?;
+                    let path = entry.path().to_path_buf();
+                    if path.is_file() {
+                        let rel = path.strip_prefix(&canonical_base).unwrap();
+                        let rel_str = rel.to_str().unwrap().to_string();
+                        if !rel_str.starts_with(&prefix) {
+                            continue;
+                        }
+                        let metadata = entry.metadata().map_err(|err| {
+                            Error::StorageError(format!(
+                                "file backend fails to get metadata {:?}",
+                                err
+                            ))
+                        })?;
+                        let mtime = FileTime::from_last_modification_time(&metadata);
+                        progress.set_message(&rel_str);
+                        snapshot.push(SnapshotMeta {
+                            key: rel_str,
+                            size: Some(metadata.len()),
+                            last_modified: Some(mtime.unix_seconds() as u64),
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+            Ok::<_, Error>(snapshot)
+        })
+        .await
+        .map_err(|err| Error::ProcessError(format!("error while scanning prefixes: {:?}", err)))?
+    }
+
     fn info(&self) -> String {
         format!("file (meta), {:?}", self)
     }
@@ -108,8 +222,19 @@ impl<Snapshot: Key + Metadata> TargetStorage<Snapshot, ByteStream> for FileBacke
     }
 
     async fn delete_object(&self, snapshot: &Snapshot, _mission: &Mission) -> Result<()> {
-        let target = format!("{}/{}", self.base_path, snapshot.key());
-        tokio::fs::remove_file(target).await?;
+        let base = std::path::PathBuf::from(&self.base_path);
+        let target = base.join(snapshot.key());
+        tokio::fs::remove_file(&target).await?;
+        let mut dir = target.parent();
+        while let Some(parent) = dir {
+            if parent == base.as_path() || !parent.starts_with(&base) {
+                break;
+            }
+            if tokio::fs::remove_dir(parent).await.is_err() {
+                break;
+            }
+            dir = parent.parent();
+        }
         Ok(())
     }
 }
@@ -128,6 +253,36 @@ impl SnapshotStorage<SnapshotPath> for FileBackend {
                 .map(|x| SnapshotPath::new(x.key))
                 .collect(),
         )
+    }
+
+    async fn snapshot_keys(
+        &mut self,
+        keys: &[String],
+        mission: Mission,
+        config: &SnapshotConfig,
+    ) -> Result<Vec<SnapshotPath>> {
+        Ok(
+            <Self as SnapshotStorage<SnapshotMeta>>::snapshot_keys(self, keys, mission, config)
+                .await?
+                .into_iter()
+                .map(|x| SnapshotPath::new(x.key))
+                .collect(),
+        )
+    }
+
+    async fn snapshot_prefixes(
+        &mut self,
+        prefixes: &[String],
+        mission: Mission,
+        config: &SnapshotConfig,
+    ) -> Result<Vec<SnapshotPath>> {
+        Ok(<Self as SnapshotStorage<SnapshotMeta>>::snapshot_prefixes(
+            self, prefixes, mission, config,
+        )
+        .await?
+        .into_iter()
+        .map(|x| SnapshotPath::new(x.key))
+        .collect())
     }
 
     fn info(&self) -> String {

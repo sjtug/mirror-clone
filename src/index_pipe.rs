@@ -225,6 +225,18 @@ where
         Ok(snapshot)
     }
 
+    fn is_partial_snapshot(&self) -> bool {
+        self.source.is_partial_snapshot()
+    }
+
+    fn incremental_delete_prefixes(&self) -> Vec<String> {
+        self.source.incremental_delete_prefixes()
+    }
+
+    async fn on_transfer_complete(&self, dry_run: bool) -> Result<()> {
+        self.source.on_transfer_complete(dry_run).await
+    }
+
     fn info(&self) -> String {
         format!("IndexPipe (path) <{}>", self.source.info())
     }
@@ -245,6 +257,18 @@ where
             self.snapshot_index_keys(snapshot.iter().map(|x| x.key().to_owned()).collect());
         snapshot.extend(index_keys.into_iter().map(SnapshotMeta::force));
         Ok(snapshot)
+    }
+
+    fn is_partial_snapshot(&self) -> bool {
+        self.source.is_partial_snapshot()
+    }
+
+    fn incremental_delete_prefixes(&self) -> Vec<String> {
+        self.source.incremental_delete_prefixes()
+    }
+
+    async fn on_transfer_complete(&self, dry_run: bool) -> Result<()> {
+        self.source.on_transfer_complete(dry_run).await
     }
 
     fn info(&self) -> String {

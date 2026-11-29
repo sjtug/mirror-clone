@@ -97,11 +97,6 @@ pub struct ObjectInfoWithUrl {
     pub url: String,
 }
 
-#[derive(Debug, Deserialize)]
-struct ContentMeta {
-    download_url: String,
-}
-
 pub async fn list_files(
     client: &Client,
     config: &GhcupRepoConfig,
@@ -115,6 +110,7 @@ pub async fn list_files(
     let tree_meta: TreeMeta = crate::utils::add_github_auth(client.get(tree_url))
         .send()
         .await?
+        .error_for_status()?
         .json()
         .await?;
     Ok(tree_meta
@@ -142,24 +138,44 @@ pub fn filter_map_file_objs(
     })
 }
 
-pub async fn get_raw_blob_url(
-    client: &Client,
-    config: &GhcupRepoConfig,
-    object: ObjectInfo,
-) -> Result<ObjectInfoWithUrl> {
-    let content: ContentMeta = crate::utils::add_github_auth(client.get(format!(
-        "https://api.github.com/repos/{}/contents/{}",
-        config.repo, object.path
-    )))
-    .send()
-    .await?
-    .json()
-    .await?;
-    Ok(ObjectInfoWithUrl {
+/// Build the direct `raw.githubusercontent.com` download URL without issuing a
+/// per-file GitHub REST `/contents/{path}` API request.
+pub fn raw_blob_url(config: &GhcupRepoConfig, object: ObjectInfo) -> ObjectInfoWithUrl {
+    let url = format!(
+        "https://raw.githubusercontent.com/{}/{}/{}",
+        config.repo.trim_matches('/'),
+        config.branch.trim_matches('/'),
+        object.path.trim_start_matches('/')
+    );
+    ObjectInfoWithUrl {
         name: object.name,
         path: object.path,
         version: object.version,
         is_sig: object.is_sig,
-        url: content.download_url,
-    })
+        url,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_blob_url_builds_direct_github_raw_link() {
+        let cfg = GhcupRepoConfig {
+            repo: "haskell/ghcup-metadata".to_string(),
+            branch: "master".to_string(),
+        };
+        let obj = ObjectInfo {
+            name: "ghcup-0.0.9.yaml".to_string(),
+            path: "ghcup-0.0.9.yaml".to_string(),
+            is_sig: false,
+            version: Version::new(0, 0, 9),
+        };
+        let resolved = raw_blob_url(&cfg, obj);
+        assert_eq!(
+            resolved.url,
+            "https://raw.githubusercontent.com/haskell/ghcup-metadata/master/ghcup-0.0.9.yaml"
+        );
+    }
 }

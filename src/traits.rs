@@ -9,6 +9,48 @@ pub trait SnapshotStorage<SnapshotItem>: Send + Sync + 'static {
         mission: Mission,
         config: &SnapshotConfig,
     ) -> Result<Vec<SnapshotItem>>;
+
+    /// Snapshot only the specified keys when the source snapshot is incremental.
+    /// Defaults to taking a full snapshot for backends that don't support point lookups.
+    async fn snapshot_keys(
+        &mut self,
+        _keys: &[String],
+        mission: Mission,
+        config: &SnapshotConfig,
+    ) -> Result<Vec<SnapshotItem>> {
+        self.snapshot(mission, config).await
+    }
+
+    /// Snapshot all existing objects under the specified relative key prefixes
+    /// (e.g. `packages/<removed_pkg>/`) for scoped deletion during incremental runs.
+    async fn snapshot_prefixes(
+        &mut self,
+        _prefixes: &[String],
+        _mission: Mission,
+        _config: &SnapshotConfig,
+    ) -> Result<Vec<SnapshotItem>> {
+        Ok(vec![])
+    }
+
+    /// Whether the most recent `snapshot()` returned only an incremental subset
+    /// of the source. When `true`, `SimpleDiffTransfer` skips full deletions and
+    /// uses `snapshot_keys()` against the target.
+    fn is_partial_snapshot(&self) -> bool {
+        false
+    }
+
+    /// Relative key prefixes to prune during an incremental (`is_partial_snapshot()`)
+    /// run — e.g. packages removed from upstream's compact package list.
+    fn incremental_delete_prefixes(&self) -> Vec<String> {
+        vec![]
+    }
+
+    /// Invoked after all planned updates (and deletions, if enabled) complete
+    /// with zero errors.
+    async fn on_transfer_complete(&self, _dry_run: bool) -> Result<()> {
+        Ok(())
+    }
+
     fn info(&self) -> String;
 }
 
