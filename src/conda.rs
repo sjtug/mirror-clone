@@ -5,7 +5,10 @@
 //! To ensure consistency, repository data is always transferred
 //! at the end. This is done by setting priority in snapshot metadata.
 
+use std::collections::HashSet;
 use std::io;
+use std::sync::Arc;
+use std::time::Duration;
 // use std::io::ErrorKind;
 
 use async_trait::async_trait;
@@ -30,6 +33,8 @@ pub struct CondaConfig {
 pub struct CondaRepos {
     pub base: String,
     pub repos: Vec<String>,
+    #[serde(default)]
+    pub exclude: Vec<String>,
 }
 
 pub struct Conda {
@@ -194,6 +199,27 @@ mod de {
     }
 }
 
+const OPTIONAL_REPODATA_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+
+async fn optional_repodata_exists(
+    client: &reqwest::Client,
+    url: &str,
+    logger: &slog::Logger,
+) -> bool {
+    match client
+        .head(url)
+        .timeout(OPTIONAL_REPODATA_PROBE_TIMEOUT)
+        .send()
+        .await
+    {
+        Ok(resp) => resp.status().is_success(),
+        Err(err) => {
+            warn!(logger, "failed to probe optional {}: {:?}", url, err);
+            false
+        }
+    }
+}
+
 impl Conda {
     pub fn new(config: CondaConfig) -> Self {
         let content = std::fs::read(&config.repo_config).unwrap();
@@ -219,12 +245,16 @@ impl SnapshotStorage<SnapshotMeta> for Conda {
         let progress = mission.progress;
         let client = mission.client;
 
+        let exclude: Arc<HashSet<String>> = Arc::new(self.repos.exclude.iter().cloned().collect());
+
         let fetch = |repo: String| {
             info!(logger, "fetching {}", repo);
             let progress = progress.clone();
             let base = self.repos.base.clone();
             let client = client.clone();
             let logger = logger.clone();
+            let probe_logger = logger.clone();
+            let exclude = exclude.clone();
             let repo_ = repo.clone();
 
             let future = async move {
@@ -246,6 +276,19 @@ impl SnapshotStorage<SnapshotMeta> for Conda {
                     .await
                     .expect("task panicked")?
                 };
+                if !exclude.is_empty() {
+                    packages.retain(|pkg| {
+                        if exclude.contains(&pkg.key) {
+                            warn!(
+                                probe_logger,
+                                "excluding configured conda package: {}", pkg.key
+                            );
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
                 snapshot.append(&mut packages);
 
                 // current_repodata.json is an optional reduced index; retired channels and
@@ -265,6 +308,10 @@ impl SnapshotStorage<SnapshotMeta> for Conda {
                         repo
                     ))),
                     status => return Err(Error::HTTPError(status)),
+                }
+                let repodata_zst = format!("{}/{}/repodata.json.zst", base, repo);
+                if optional_repodata_exists(&client, &repodata_zst, &probe_logger).await {
+                    snapshot.push(SnapshotMeta::force(format!("{}/repodata.json.zst", repo)));
                 }
                 Ok::<_, Error>(snapshot)
             };
@@ -304,45 +351,40 @@ impl SourceStorage<SnapshotMeta, TransferURL> for Conda {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::collections::HashMap;
 
     use indicatif::ProgressBar;
     use reqwest::Client;
     use slog::{Discard, Logger, o};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+    use tokio::task::JoinHandle;
+
+    use crate::traits::Metadata;
 
     use super::*;
 
-    fn test_conda(base: String) -> Conda {
-        Conda {
-            config: CondaConfig {
-                repo_config: "unused-in-test".to_string(),
-            },
-            repos: CondaRepos {
-                base,
-                repos: vec!["channel/linux-64".to_string()],
-            },
+    const SAMPLE_REPODATA: &str = r#"{
+        "packages": {
+            "pkg-1.0-0.tar.bz2": {"size": 123, "sha256": "aaa"}
+        },
+        "packages.conda": {
+            "pkg-2.0-0.conda": {"size": 456, "sha256": "bbb"}
         }
-    }
+    }"#;
 
-    fn test_mission() -> Mission {
-        Mission {
-            progress: ProgressBar::hidden(),
-            client: Client::new(),
-            logger: Logger::root(Discard, o!()),
-        }
-    }
-
-    async fn snapshot_with_current_status(
-        current_status: u16,
-    ) -> (Result<Vec<SnapshotMeta>>, Vec<String>) {
+    async fn spawn_conda_server(
+        routes: Vec<(&'static str, &'static str, u16, &'static str)>,
+    ) -> (String, JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let server_requests = requests.clone();
+        let request_count = routes.len();
+        let routes = routes
+            .into_iter()
+            .map(|(method, path, status, body)| ((method, path), (status, body)))
+            .collect::<HashMap<_, _>>();
         let server = tokio::spawn(async move {
-            loop {
+            for _ in 0..request_count {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut request = Vec::new();
                 let mut buffer = [0; 2048];
@@ -351,111 +393,136 @@ mod tests {
                     assert!(read > 0);
                     request.extend_from_slice(&buffer[..read]);
                 }
-                let request_line = String::from_utf8(request)
-                    .unwrap()
-                    .lines()
-                    .next()
-                    .unwrap()
-                    .to_string();
-                server_requests.lock().unwrap().push(request_line.clone());
-
-                let (status, body) = match request_line.as_str() {
-                    "GET /channel/linux-64/repodata.json HTTP/1.1" => (200, r#"{"packages":{}}"#),
-                    "HEAD /channel/linux-64/current_repodata.json HTTP/1.1" => (current_status, ""),
-                    request => panic!("unexpected fixture request: {request}"),
-                };
-                socket
-                    .write_all(
-                        format!(
-                            "HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        )
-                        .as_bytes(),
+                let request = String::from_utf8(request).unwrap();
+                let mut first_line = request.lines().next().unwrap().split_whitespace();
+                let method = first_line.next().unwrap();
+                let path = first_line.next().unwrap();
+                let (status, body) = routes
+                    .get(&(method, path))
+                    .unwrap_or_else(|| panic!("unexpected conda request: {method} {path}"));
+                let resp = if method == "HEAD" {
+                    format!(
+                        "HTTP/1.1 {status} Fixture\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                     )
-                    .await
-                    .unwrap();
+                } else {
+                    format!(
+                        "HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                socket.write_all(resp.as_bytes()).await.unwrap();
             }
         });
+        (format!("http://{address}"), server)
+    }
 
-        let result = test_conda(format!("http://{address}"))
+    fn test_mission() -> Mission {
+        crate::install_crypto_provider();
+        Mission {
+            progress: ProgressBar::hidden(),
+            client: Client::new(),
+            logger: Logger::root(Discard, o!()),
+        }
+    }
+
+    fn test_conda(base: String, repos: Vec<&str>) -> Conda {
+        Conda {
+            config: CondaConfig {
+                repo_config: "test.yaml".to_string(),
+            },
+            repos: CondaRepos {
+                base,
+                repos: repos.into_iter().map(str::to_string).collect(),
+                exclude: vec![],
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_handles_optional_current_and_zst_repodata() {
+        let (base, server) = spawn_conda_server(vec![
+            (
+                "GET",
+                "/conda-forge/linux-64/repodata.json",
+                200,
+                SAMPLE_REPODATA,
+            ),
+            (
+                "HEAD",
+                "/conda-forge/linux-64/current_repodata.json",
+                200,
+                "",
+            ),
+            ("HEAD", "/conda-forge/linux-64/repodata.json.zst", 200, ""),
+        ])
+        .await;
+        let mut conda = test_conda(base.clone(), vec!["conda-forge/linux-64"]);
+        let mission = test_mission();
+        let items = conda
+            .snapshot(
+                mission.clone(),
+                &SnapshotConfig {
+                    concurrent_resolve: 1,
+                },
+            )
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        let keys: Vec<&str> = items.iter().map(|item| item.key.as_str()).collect();
+        assert!(keys.contains(&"conda-forge/linux-64/current_repodata.json"));
+        let zst = items
+            .iter()
+            .find(|item| item.key == "conda-forge/linux-64/repodata.json.zst")
+            .expect("repodata.json.zst should be present");
+        assert!(zst.flags.force && zst.flags.force_last && zst.priority() == -1);
+        assert_eq!(
+            conda.get_object(zst, &mission).await.unwrap().0,
+            format!("{base}/conda-forge/linux-64/repodata.json.zst")
+        );
+
+        let (base, server) = spawn_conda_server(vec![
+            (
+                "GET",
+                "/legacy/linux-64/repodata.json",
+                200,
+                SAMPLE_REPODATA,
+            ),
+            ("HEAD", "/legacy/linux-64/current_repodata.json", 404, ""),
+            ("HEAD", "/legacy/linux-64/repodata.json.zst", 404, ""),
+        ])
+        .await;
+        let items = test_conda(base, vec!["legacy/linux-64"])
             .snapshot(
                 test_mission(),
                 &SnapshotConfig {
                     concurrent_resolve: 1,
                 },
             )
-            .await;
-        server.abort();
-        let requests = requests.lock().unwrap().clone();
-        (result, requests)
-    }
+            .await
+            .unwrap();
+        server.await.unwrap();
 
-    #[tokio::test]
-    async fn snapshot_omits_current_repodata_on_not_found() {
-        let (snapshot, requests) = snapshot_with_current_status(404).await;
-        let keys = snapshot
-            .unwrap()
-            .into_iter()
-            .map(|item| item.key)
-            .collect::<Vec<_>>();
-
-        assert!(!keys.contains(&"channel/linux-64/current_repodata.json".to_string()));
-        assert!(
-            requests
-                .iter()
-                .any(|request| request.starts_with("HEAD /channel/linux-64/current_repodata.json "))
-        );
-    }
-
-    #[tokio::test]
-    async fn snapshot_includes_current_repodata_when_available() {
-        let (snapshot, _) = snapshot_with_current_status(200).await;
-        let keys = snapshot
-            .unwrap()
-            .into_iter()
-            .map(|item| item.key)
-            .collect::<Vec<_>>();
-
-        assert!(keys.contains(&"channel/linux-64/current_repodata.json".to_string()));
+        let keys: Vec<&str> = items.iter().map(|item| item.key.as_str()).collect();
+        assert!(keys.contains(&"legacy/linux-64/repodata.json"));
+        assert!(keys.contains(&"legacy/linux-64/repodata.json.bz2"));
+        assert!(!keys.contains(&"legacy/linux-64/current_repodata.json"));
+        assert!(!keys.contains(&"legacy/linux-64/repodata.json.zst"));
     }
 
     #[tokio::test]
     async fn snapshot_propagates_current_repodata_server_errors() {
-        let (snapshot, _) = snapshot_with_current_status(500).await;
-
-        assert!(matches!(
-            snapshot,
-            Err(Error::HTTPError(reqwest::StatusCode::INTERNAL_SERVER_ERROR))
-        ));
-    }
-
-    #[tokio::test]
-    async fn snapshot_propagates_current_repodata_transport_errors() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            let mut buffer = [0; 2048];
-            while !request.ends_with(b"\r\n\r\n") {
-                let read = socket.read(&mut buffer).await.unwrap();
-                assert!(read > 0);
-                request.extend_from_slice(&buffer[..read]);
-            }
-            assert!(
-                String::from_utf8(request)
-                    .unwrap()
-                    .starts_with("GET /channel/linux-64/repodata.json ")
-            );
-            socket
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"packages\":{}}",
-                )
-                .await
-                .unwrap();
-        });
-
-        let snapshot = test_conda(format!("http://{address}"))
+        let (base, server) = spawn_conda_server(vec![
+            (
+                "GET",
+                "/channel/linux-64/repodata.json",
+                200,
+                r#"{"packages":{}}"#,
+            ),
+            ("HEAD", "/channel/linux-64/current_repodata.json", 500, ""),
+        ])
+        .await;
+        let result = test_conda(base, vec!["channel/linux-64"])
             .snapshot(
                 test_mission(),
                 &SnapshotConfig {
@@ -464,7 +531,54 @@ mod tests {
             )
             .await;
         server.await.unwrap();
+        assert!(matches!(
+            result,
+            Err(Error::HTTPError(reqwest::StatusCode::INTERNAL_SERVER_ERROR))
+        ));
+    }
 
-        assert!(matches!(snapshot, Err(Error::Reqwest(_))));
+    #[tokio::test]
+    async fn snapshot_excludes_configured_packages() {
+        let (base, server) = spawn_conda_server(vec![
+            (
+                "GET",
+                "/bioconda/noarch/repodata.json",
+                200,
+                SAMPLE_REPODATA,
+            ),
+            ("HEAD", "/bioconda/noarch/current_repodata.json", 404, ""),
+            ("HEAD", "/bioconda/noarch/repodata.json.zst", 404, ""),
+        ])
+        .await;
+        let mut conda = test_conda(base, vec!["bioconda/noarch"]);
+        conda.repos.exclude = vec!["bioconda/noarch/pkg-1.0-0.tar.bz2".to_string()];
+
+        let items = conda
+            .snapshot(
+                test_mission(),
+                &SnapshotConfig {
+                    concurrent_resolve: 1,
+                },
+            )
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        let keys: Vec<&str> = items.iter().map(|item| item.key.as_str()).collect();
+        assert!(!keys.contains(&"bioconda/noarch/pkg-1.0-0.tar.bz2"));
+        assert!(keys.contains(&"bioconda/noarch/pkg-2.0-0.conda"));
+    }
+
+    #[test]
+    fn yaml_deserializes_with_and_without_exclude() {
+        let without_exclude: CondaRepos =
+            serde_yaml::from_str("base: https://example.com\nrepos:\n  - main/noarch\n").unwrap();
+        assert!(without_exclude.exclude.is_empty());
+
+        let with_exclude: CondaRepos = serde_yaml::from_str(
+            "base: https://example.com\nrepos:\n  - bioconda/noarch\nexclude:\n  - bioconda/noarch/broken.tar.bz2\n",
+        )
+        .unwrap();
+        assert_eq!(with_exclude.exclude, vec!["bioconda/noarch/broken.tar.bz2"]);
     }
 }

@@ -8,6 +8,7 @@
 //!
 //! Pypi supports path snapshot, and TransferURL source object.
 
+use std::collections::HashSet;
 use std::env;
 
 use async_trait::async_trait;
@@ -24,6 +25,7 @@ use google_bigquery2::{Bigquery, common, yup_oauth2};
 use regex::Regex;
 use reqwest::Client;
 use rigetti_hyper_proxy::{Intercept, Proxy, ProxyConnector};
+use serde::Deserialize;
 use serde_json::Value;
 use slog::{Logger, info, warn};
 use structopt::StructOpt;
@@ -53,14 +55,14 @@ pub struct Pypi {
     /// Base of simple index
     #[structopt(
         long,
-        default_value = "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple",
+        default_value = "https://pypi.org/simple",
         help = "Base of simple index"
     )]
     pub simple_base: String,
     /// Base of package base
     #[structopt(
         long,
-        default_value = "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/packages",
+        default_value = "https://files.pythonhosted.org/packages",
         help = "Base of package index"
     )]
     pub package_base: String,
@@ -70,6 +72,14 @@ pub struct Pypi {
     /// previous cache.
     #[structopt(long)]
     pub bq_query: bool,
+    /// Optional URL of a top-pypi-packages JSON feed (e.g. hugovk/top-pypi-packages
+    /// `top-pypi-packages-30-days.min.json`) used instead of BigQuery to select the
+    /// most downloaded packages without consuming GCP query quota.
+    #[structopt(long)]
+    pub top_packages_url: Option<String>,
+    /// Maximum number of projects to take from `--top-packages-url`.
+    #[structopt(long, default_value = "1000")]
+    pub top_packages_limit: usize,
     /// Only keep recent N versions per package.
     /// Please consider adding `--no-delete` parameter on simple diff transfer to avoid clearing
     /// previous cache.
@@ -97,13 +107,101 @@ async fn pypi_index(
         .await?;
 
     info!(logger, "parsing index...");
-    let matcher = Regex::new(r#"<a.*href=".*?".*>(.*?)</a>"#).unwrap();
+    let matcher = Regex::new(r#"<a[^>]*href="[^"]*"[^>]*>([^<]+)</a>"#).unwrap();
     if debug {
-        index = index[..1000].to_string();
+        index = index[..1000.min(index.len())].to_string();
     }
     Ok(matcher
         .captures_iter(&index)
-        .map(|cap| cap[1].to_string())
+        .map(|cap| normalize_project_name(cap[1].trim()))
+        .collect())
+}
+
+/// Normalize a PyPI project name according to PEP 503.
+fn normalize_project_name(name: &str) -> String {
+    static RE_SEP: once_cell::sync::Lazy<Regex> =
+        once_cell::sync::Lazy::new(|| Regex::new(r"[-_.]+").unwrap());
+    RE_SEP.replace_all(name, "-").to_ascii_lowercase()
+}
+
+#[derive(Deserialize)]
+struct TopPackagesFeed {
+    rows: Vec<TopPackageRow>,
+}
+
+#[derive(Deserialize)]
+struct TopPackageRow {
+    project: String,
+}
+
+fn parse_top_packages_json(body: &str, limit: usize) -> Result<Vec<String>> {
+    let feed: TopPackagesFeed = serde_json::from_str(body).map_err(|err| {
+        Error::PipeError(format!("failed to parse top-packages JSON feed: {err}"))
+    })?;
+    let mut seen = HashSet::new();
+    let mut projects = Vec::new();
+    for row in feed.rows {
+        let normalized = normalize_project_name(row.project.trim());
+        if normalized.is_empty() || !seen.insert(normalized.clone()) {
+            continue;
+        }
+        projects.push(normalized);
+        if projects.len() >= limit {
+            break;
+        }
+    }
+    if projects.is_empty() {
+        return Err(Error::PipeError(
+            "top-packages JSON feed returned no projects".to_string(),
+        ));
+    }
+    Ok(projects)
+}
+
+async fn top_packages_index(
+    logger: &Logger,
+    client: &Client,
+    url: &str,
+    limit: usize,
+) -> Result<Vec<String>> {
+    info!(logger, "downloading top-packages JSON feed"; "url" => url, "limit" => limit);
+    let body = client
+        .get(url)
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+    let projects = parse_top_packages_json(&body, limit)?;
+    info!(logger, "selected {} top PyPI projects", projects.len());
+    Ok(projects)
+}
+
+/// Parse `<a href="...">filename</a>` entries from a PEP 503 simple package page,
+/// resolving both absolute (e.g. `https://files.pythonhosted.org/packages/...`)
+/// and relative (e.g. `../../packages/...`) URLs and stripping fragments/queries.
+fn extract_package_links(
+    simple_base: &str,
+    name: &str,
+    html: &str,
+) -> Result<Vec<(String, String)>> {
+    static RE_LINK: once_cell::sync::Lazy<Regex> = once_cell::sync::Lazy::new(|| {
+        Regex::new(r#"<a[^>]*href="([^"]+)"[^>]*>([^<]+)</a>"#).unwrap()
+    });
+    let base_url = url::Url::parse(&format!(
+        "{}/{}/",
+        simple_base.trim_end_matches('/'),
+        name.trim_matches('/')
+    ))
+    .map_err(|err| Error::ConfigureError(format!("invalid simple base URL: {}", err)))?;
+
+    Ok(RE_LINK
+        .captures_iter(html)
+        .filter_map(|cap| {
+            let parsed = base_url.join(&cap[1]).ok()?;
+            let cleaned: &str = &parsed[..url::Position::AfterPath];
+            Some((cleaned.to_string(), cap[2].trim().to_string()))
+        })
         .collect())
 }
 
@@ -301,7 +399,12 @@ impl SnapshotStorage<SnapshotPath> for Pypi {
         let progress = mission.progress;
         let client = mission.client;
 
-        let projects = if self.bq_query {
+        let projects = if let Some(ref url) = self.top_packages_url {
+            if self.debug {
+                warn!(logger, "debug mode is ignored in top-packages-url mode");
+            }
+            top_packages_index(&logger, &client, url, self.top_packages_limit).await?
+        } else if self.bq_query {
             if self.debug {
                 warn!(logger, "debug mode is ignored in bigquery mode");
             }
@@ -314,14 +417,12 @@ impl SnapshotStorage<SnapshotPath> for Pypi {
         progress.set_length(projects.len() as u64);
         progress.set_style(bar());
 
-        let matcher = Regex::new(r#"<a.*href="(.*?)".*>(.*?)</a>"#).unwrap();
         let packages: Result<Vec<Vec<(String, String)>>> =
             stream::iter(projects.into_iter().map(|name| {
                 let client = client.clone();
                 let simple_base = self.simple_base.clone();
                 let keep_recent = self.keep_recent;
                 let progress = progress.clone();
-                let matcher = matcher.clone();
                 let logger = logger.clone();
 
                 let func = {
@@ -329,20 +430,13 @@ impl SnapshotStorage<SnapshotPath> for Pypi {
                     async move {
                         progress.set_message(&name);
                         let package = client
-                            .get(format!("{}/{}/", simple_base, name))
+                            .get(format!("{}/{}/", simple_base.trim_end_matches('/'), name))
                             .send()
                             .await?
+                            .error_for_status()?
                             .text()
                             .await?;
-                        let caps: Vec<(String, String)> = matcher
-                            .captures_iter(&package)
-                            .map(|cap| {
-                                let url = format!("{}/{}/{}", simple_base, name, &cap[1]);
-                                let parsed = url::Url::parse(&url).unwrap();
-                                let cleaned: &str = &parsed[..url::Position::AfterPath];
-                                (cleaned.to_string(), cap[2].to_string())
-                            })
-                            .collect();
+                        let caps = extract_package_links(&simple_base, &name, &package)?;
                         let caps = if let Some(keep_recent) = keep_recent {
                             truncate_to_recent(&logger, &name, caps, keep_recent)
                         } else {
@@ -398,6 +492,90 @@ impl SnapshotStorage<SnapshotPath> for Pypi {
 #[async_trait]
 impl SourceStorage<SnapshotPath, TransferURL> for Pypi {
     async fn get_object(&self, snapshot: &SnapshotPath, _mission: &Mission) -> Result<TransferURL> {
-        Ok(TransferURL(format!("{}/{}", self.package_base, snapshot.0)))
+        Ok(TransferURL(format!(
+            "{}/{}",
+            self.package_base.trim_end_matches('/'),
+            snapshot.0
+        )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_extract_official_pypi_links() {
+        let html = r#"<!DOCTYPE html>
+<html><body>
+<a href="https://files.pythonhosted.org/packages/1e/db/4254e3eabe8020b458f1a747140d32277ec7a271daf1d235b70dc0b4e6e3/requests-2.32.5-py3-none-any.whl#sha256=abcdef" data-requires-python="&gt;=3.9">requests-2.32.5-py3-none-any.whl</a><br />
+<a href="https://files.pythonhosted.org/packages/ba/bb/dfa0141a/requests-0.2.0.tar.gz#sha256=123456" >requests-0.2.0.tar.gz</a><br />
+</body></html>"#;
+
+        let links = extract_package_links("https://pypi.org/simple", "requests", html).unwrap();
+        assert_eq!(links.len(), 2);
+        assert_eq!(
+            links[0],
+            (
+                "https://files.pythonhosted.org/packages/1e/db/4254e3eabe8020b458f1a747140d32277ec7a271daf1d235b70dc0b4e6e3/requests-2.32.5-py3-none-any.whl".to_string(),
+                "requests-2.32.5-py3-none-any.whl".to_string(),
+            )
+        );
+        assert_eq!(
+            links[1],
+            (
+                "https://files.pythonhosted.org/packages/ba/bb/dfa0141a/requests-0.2.0.tar.gz"
+                    .to_string(),
+                "requests-0.2.0.tar.gz".to_string(),
+            )
+        );
+    }
+
+    #[test]
+    fn test_extract_relative_mirror_links() {
+        let html = r#"<a href="../../packages/62/35/0230421b/requests-0.10.0.tar.gz#sha256=210a82">requests-0.10.0.tar.gz</a><br/>"#;
+        let links = extract_package_links(
+            "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple",
+            "requests",
+            html,
+        )
+        .unwrap();
+        assert_eq!(
+            links,
+            vec![(
+                "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/packages/62/35/0230421b/requests-0.10.0.tar.gz".to_string(),
+                "requests-0.10.0.tar.gz".to_string(),
+            )]
+        );
+    }
+
+    #[test]
+    fn test_normalize_project_name() {
+        assert_eq!(
+            normalize_project_name("Typing_Extensions"),
+            "typing-extensions"
+        );
+        assert_eq!(normalize_project_name("0-._.-0"), "0-0");
+    }
+
+    #[test]
+    fn test_parse_top_packages_json_normalizes_dedups_and_limits() {
+        let json = r#"{
+            "last_update": "2026-11-01 06:41:05",
+            "rows": [
+                {"download_count": 300, "project": "Typing_Extensions"},
+                {"download_count": 250, "project": "typing-extensions"},
+                {"download_count": 200, "project": "Boto3"},
+                {"download_count": 100, "project": "urllib3"}
+            ]
+        }"#;
+        let projects = parse_top_packages_json(json, 2).unwrap();
+        assert_eq!(projects, vec!["typing-extensions", "boto3"]);
+    }
+
+    #[test]
+    fn test_parse_top_packages_json_rejects_empty_rows() {
+        let err = parse_top_packages_json(r#"{"rows":[]}"#, 10).unwrap_err();
+        assert!(err.to_string().contains("no projects"), "{err:?}");
     }
 }

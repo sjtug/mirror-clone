@@ -31,6 +31,7 @@ mod dart;
 mod error;
 mod file_backend;
 mod filter_pipe;
+mod flathub;
 mod ghcup;
 mod github_release;
 mod gradle;
@@ -147,6 +148,9 @@ fn main() {
     if matches!(&opts.source, Source::Conda(_)) && opts.s3_config.s3_prefix_hint_mode.is_none() {
         opts.s3_config.s3_prefix_hint_mode = Some("conda".to_string());
     }
+    if matches!(&opts.source, Source::CratesIo(_)) && opts.s3_config.s3_prefix_hint_mode.is_none() {
+        opts.s3_config.s3_prefix_hint_mode = Some("crates".to_string());
+    }
     // Keep generated package indexes in a deletable namespace separate from
     // on-demand artifact objects stored directly below the configured prefix.
     if matches!(&opts.source, Source::SimpleRepository(_))
@@ -207,12 +211,15 @@ fn main() {
                 );
             }
             Source::CratesIo(source) => {
-                transfer!(
-                    opts,
-                    source,
-                    transfer_config,
-                    index_checksum_bytes_pipe!(buffer_path, prefix, false, 999)
-                );
+                let checksum_pipe = |source| {
+                    let bytestream = stream_pipe::ByteStreamPipe::new(
+                        source,
+                        buffer_path.clone().unwrap(),
+                        false,
+                    );
+                    checksum_pipe::ChecksumPipe::new(bytestream)
+                };
+                transfer!(opts, source, transfer_config, checksum_pipe);
             }
             Source::Conda(config) => {
                 let source = conda::Conda::new(config);
@@ -240,12 +247,24 @@ fn main() {
                 );
             }
             Source::DartPub(source) => {
-                transfer!(
-                    opts,
-                    source,
-                    transfer_config,
-                    index_bytes_pipe!(buffer_path, prefix, false, 999)
-                );
+                let checksum_pipe = |source| {
+                    let bytestream = stream_pipe::ByteStreamPipe::new(
+                        source,
+                        buffer_path.clone().unwrap(),
+                        false,
+                    );
+                    checksum_pipe::ChecksumPipe::new(bytestream)
+                };
+                if matches!(opts.target_type, Target::File) || source.state_file.is_some() {
+                    transfer!(opts, source, transfer_config, checksum_pipe);
+                } else {
+                    transfer!(
+                        opts,
+                        source,
+                        transfer_config,
+                        index_checksum_bytes_pipe!(buffer_path, prefix, false, 999)
+                    );
+                }
             }
             Source::Gradle(source) => {
                 transfer!(
@@ -418,6 +437,12 @@ fn main() {
             }
             Source::SimpleRepository(source) => {
                 transfer!(opts, source, transfer_config, id_pipe!());
+            }
+            Source::Flathub(source) => {
+                let pipe = |source| {
+                    stream_pipe::ByteStreamPipe::new(source, buffer_path.clone().unwrap(), false)
+                };
+                transfer!(opts, source, transfer_config, pipe);
             }
         }
         Ok::<(), error::Error>(())

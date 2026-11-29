@@ -17,6 +17,7 @@ pub struct SnapshotMeta {
     pub last_modified: Option<u64>,
     pub checksum_method: Option<String>,
     pub checksum: Option<String>,
+    pub md5: Option<String>,
     pub flags: SnapshotMetaFlag,
 }
 
@@ -96,6 +97,9 @@ impl Diff for SnapshotMeta {
         if !compare_option(&self.checksum, &other.checksum) {
             return true;
         }
+        if !compare_option(&self.md5, &other.md5) {
+            return true;
+        }
         if self.flags.force || other.flags.force {
             return true;
         }
@@ -118,5 +122,53 @@ impl Metadata for SnapshotMeta {
 
     fn checksum_method(&self) -> Option<&str> {
         self.checksum_method.as_deref()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diff_uses_md5_without_breaking_sha256_sources() {
+        let same_a = SnapshotMeta {
+            key: "torch/index.v1_html".to_string(),
+            size: Some(42),
+            md5: Some("0123456789abcdef0123456789abcdef".to_string()),
+            ..Default::default()
+        };
+        let same_b = SnapshotMeta {
+            key: "torch/index.v1_html".to_string(),
+            size: Some(42),
+            md5: Some("0123456789abcdef0123456789abcdef".to_string()),
+            ..Default::default()
+        };
+        assert!(!same_a.diff(&same_b));
+
+        let changed_md5 = SnapshotMeta {
+            key: "torch/index.v1_html".to_string(),
+            size: Some(42),
+            md5: Some("fedcba9876543210fedcba9876543210".to_string()),
+            ..Default::default()
+        };
+        assert!(same_a.diff(&changed_md5));
+
+        let conda_src = SnapshotMeta {
+            key: "conda-forge/noarch/pkg.conda".to_string(),
+            size: Some(1234),
+            checksum_method: Some("sha256".to_string()),
+            checksum: Some("deadbeef".to_string()),
+            ..Default::default()
+        };
+        let s3_target = SnapshotMeta {
+            key: "conda-forge/noarch/pkg.conda".to_string(),
+            size: Some(1234),
+            md5: Some("0123456789abcdef0123456789abcdef".to_string()),
+            ..Default::default()
+        };
+        assert!(
+            !conda_src.diff(&s3_target),
+            "S3 ETag MD5 must not trigger spurious re-uploads for SHA-256 sources"
+        );
     }
 }

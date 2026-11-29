@@ -4,7 +4,7 @@ use slog::{info, warn};
 use crate::common::{Mission, SnapshotConfig, TransferURL};
 use crate::error::{Error, Result};
 use crate::ghcup::parser::parse_uris_from_yaml;
-use crate::ghcup::utils::get_raw_blob_url;
+use crate::ghcup::utils::raw_blob_url;
 use crate::metadata::SnapshotMeta;
 use crate::traits::{SnapshotStorage, SourceStorage};
 
@@ -49,11 +49,12 @@ impl SnapshotStorage<SnapshotMeta> for GhcupPackages {
         }
 
         progress.set_message("downloading yaml config");
-        let latest_yaml_blob_url = get_raw_blob_url(&client, repo_config, latest_yaml_obj).await?;
+        let latest_yaml_blob_url = raw_blob_url(repo_config, latest_yaml_obj);
         let yaml_data = client
             .get(latest_yaml_blob_url.url)
             .send()
             .await?
+            .error_for_status()?
             .bytes()
             .await?;
 

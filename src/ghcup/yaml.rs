@@ -2,8 +2,6 @@ use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use futures_util::future::join_all;
-use itertools::Itertools;
 use slog::info;
 
 use crate::common::{Mission, SnapshotConfig, TransferURL};
@@ -12,7 +10,7 @@ use crate::metadata::{SnapshotMeta, SnapshotMetaFlag};
 use crate::traits::{SnapshotStorage, SourceStorage};
 
 use super::GhcupRepoConfig;
-use super::utils::{filter_map_file_objs, get_raw_blob_url, list_files};
+use super::utils::{filter_map_file_objs, list_files, raw_blob_url};
 
 #[derive(Debug, Clone)]
 pub struct GhcupYaml {
@@ -50,13 +48,10 @@ impl SnapshotStorage<SnapshotMeta> for GhcupYaml {
 
         info!(logger, "fetching ghcup config...");
         progress.set_message("querying version files");
-        let yaml_objs: Vec<_> = join_all(
+        let yaml_objs: Vec<_> =
             filter_map_file_objs(list_files(&client, repo_config, &repo_config.branch).await?)
-                .map(|obj| get_raw_blob_url(&client, repo_config, obj)),
-        )
-        .await
-        .into_iter()
-        .try_collect()?;
+                .map(|obj| raw_blob_url(repo_config, obj))
+                .collect();
 
         progress.finish_with_message("done");
 

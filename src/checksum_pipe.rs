@@ -65,6 +65,18 @@ where
         self.source.snapshot(mission, config).await
     }
 
+    fn is_partial_snapshot(&self) -> bool {
+        self.source.is_partial_snapshot()
+    }
+
+    fn incremental_delete_prefixes(&self) -> Vec<String> {
+        self.source.incremental_delete_prefixes()
+    }
+
+    async fn on_transfer_complete(&self, dry_run: bool) -> Result<()> {
+        self.source.on_transfer_complete(dry_run).await
+    }
+
     fn info(&self) -> String {
         format!("ChecksumPipe <{}>", self.source.info())
     }

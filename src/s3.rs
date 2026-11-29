@@ -15,7 +15,7 @@
 //! This backend will automatically add a MIME type for object, based on
 //! suffix.
 
-use std::{collections::HashMap, sync::atomic::AtomicU64};
+use std::{collections::HashMap, future::Future, sync::atomic::AtomicU64, time::Duration};
 
 use crate::common::{Mission, SnapshotConfig, SnapshotPath};
 use crate::error::{Error, Result};
@@ -26,11 +26,12 @@ use crate::traits::{Key, SnapshotStorage, TargetStorage};
 use async_trait::async_trait;
 use aws_sdk_s3::{
     Client as S3Client,
-    config::{Region, RequestChecksumCalculation},
+    config::{Region, RequestChecksumCalculation, timeout::TimeoutConfig},
+    error::SdkError,
     primitives::ByteStream as S3ByteStream,
 };
 use futures_util::{StreamExt, stream};
-use slog::{debug, info, warn};
+use slog::{Logger, debug, info, warn};
 
 #[derive(Debug)]
 pub struct S3Config {
@@ -69,6 +70,7 @@ impl S3Backend {
             .force_path_style(true)
             // Avoid AWS-chunked trailers unsupported by jCloud S3.
             .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
+            .timeout_config(s3_timeout_config())
             .build();
         let client = S3Client::from_conf(s3_config);
         Self { config, client }
@@ -87,28 +89,30 @@ impl S3Backend {
         &self,
         additional_prefix: &str,
         max_keys: i32,
+        logger: &Logger,
     ) -> Result<(Vec<SnapshotMeta>, Vec<String>)> {
         let prefix_base = format!("{}/", self.config.prefix);
         let prefix = format!("{}{}", self.config.prefix, additional_prefix);
         let mut objects = vec![];
         let mut children = vec![];
-        let mut continuation_token = None;
+        let mut continuation_token: Option<String> = None;
 
         loop {
-            let mut req = self
-                .client
-                .list_objects_v2()
-                .bucket(self.config.bucket.clone())
-                .prefix(prefix.clone())
-                .delimiter('/')
-                .max_keys(max_keys);
-            if let Some(token) = continuation_token.take() {
-                req = req.continuation_token(token);
-            }
-            let resp = req
-                .send()
-                .await
-                .map_err(|err| s3_error("list objects (delimiter)", err))?;
+            let token_for_page = continuation_token.take();
+            let resp = retry_s3("list objects (delimiter)", logger, || {
+                let mut req = self
+                    .client
+                    .list_objects_v2()
+                    .bucket(self.config.bucket.clone())
+                    .prefix(prefix.clone())
+                    .delimiter('/')
+                    .max_keys(max_keys);
+                if let Some(token) = &token_for_page {
+                    req = req.continuation_token(token.clone());
+                }
+                async move { req.send().await }
+            })
+            .await?;
 
             for item in resp.contents() {
                 if let Some(key) = item.key()
@@ -117,6 +121,7 @@ impl S3Backend {
                     objects.push(SnapshotMeta {
                         key: key.to_string(),
                         size: item.size().and_then(|size| u64::try_from(size).ok()),
+                        md5: parse_single_part_md5_etag(item.e_tag()),
                         ..Default::default()
                     });
                 }
@@ -142,10 +147,14 @@ impl S3Backend {
     /// Discover Conda's `<channel>/<platform>/` directory layout. Objects directly
     /// under the root or a channel are collected during delimiter discovery; each
     /// platform is split into independent file-name-prefix listing shards.
-    async fn list_conda_shards(&self, max_keys: i32) -> Result<(Vec<SnapshotMeta>, Vec<String>)> {
-        let (mut objects, channels) = self.list_directory("/", max_keys).await?;
+    async fn list_conda_shards(
+        &self,
+        max_keys: i32,
+        logger: &Logger,
+    ) -> Result<(Vec<SnapshotMeta>, Vec<String>)> {
+        let (mut objects, channels) = self.list_directory("/", max_keys, logger).await?;
         let mut futures = stream::iter(channels)
-            .map(|channel| async move { self.list_directory(&channel, max_keys).await })
+            .map(|channel| async move { self.list_directory(&channel, max_keys, logger).await })
             .buffer_unordered(256);
         let mut platform_shards = vec![];
 
@@ -173,8 +182,125 @@ impl S3Backend {
     }
 }
 
+const S3_MAX_ATTEMPTS: usize = 5;
+const S3_BASE_BACKOFF_MS: u64 = 500;
+const S3_MAX_BACKOFF_MS: u64 = 10_000;
+const S3_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const S3_READ_TIMEOUT: Duration = Duration::from_secs(60);
+const S3_METADATA_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(90);
+const S3_PUT_MIN_ATTEMPT_TIMEOUT_SECS: u64 = 300;
+const S3_PUT_MIN_THROUGHPUT_BYTES_PER_SEC: u64 = 256 * 1024;
+
+/// Build explicit client-level socket timeouts so stalled/half-open jCloud S3
+/// connections abort and feed into `retry_s3` instead of hanging indefinitely.
+/// Per-operation attempt deadlines are applied separately so multi-GiB
+/// `put_object` uploads are not cut off by a short metadata timeout.
+fn s3_timeout_config() -> TimeoutConfig {
+    TimeoutConfig::builder()
+        .connect_timeout(S3_CONNECT_TIMEOUT)
+        .read_timeout(S3_READ_TIMEOUT)
+        .build()
+}
+
+fn put_attempt_timeout(length: u64) -> Duration {
+    let scaled_secs = length / S3_PUT_MIN_THROUGHPUT_BYTES_PER_SEC;
+    Duration::from_secs(scaled_secs.max(S3_PUT_MIN_ATTEMPT_TIMEOUT_SECS))
+}
+
 fn s3_error(action: &str, error: impl std::fmt::Debug) -> Error {
     Error::StorageError(format!("S3 {} error: {:?}", action, error))
+}
+
+/// Extract a lowercase 32-hex MD5 from a single-part S3 ETag (ignoring quoted
+/// multipart ETags such as `"<hex>-2"`).
+fn parse_single_part_md5_etag(etag: Option<&str>) -> Option<String> {
+    let raw = etag?.trim().trim_matches('"');
+    if raw.len() == 32 && raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(raw.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn is_retryable_s3_status(status: u16) -> bool {
+    matches!(status, 423 | 429 | 500 | 502 | 503 | 504)
+}
+
+fn is_retryable_s3_error<E>(err: &SdkError<E>) -> bool {
+    match err {
+        SdkError::DispatchFailure(_) | SdkError::TimeoutError(_) => true,
+        SdkError::ServiceError(ctx) => is_retryable_s3_status(ctx.raw().status().as_u16()),
+        SdkError::ResponseError(ctx) => is_retryable_s3_status(ctx.raw().status().as_u16()),
+        _ => false,
+    }
+}
+
+fn retry_backoff(attempt: usize) -> Duration {
+    let shift = attempt.saturating_sub(1).min(6) as u32;
+    let base = S3_BASE_BACKOFF_MS.saturating_mul(1u64 << shift);
+    let jitter = rand::random::<u64>() % 250;
+    Duration::from_millis(base.min(S3_MAX_BACKOFF_MS).saturating_add(jitter))
+}
+
+async fn retry_s3<T, E, F, Fut>(action: &str, logger: &Logger, op: F) -> Result<T>
+where
+    E: std::fmt::Debug,
+    F: FnMut() -> Fut,
+    Fut: Future<Output = std::result::Result<T, SdkError<E>>>,
+{
+    retry_s3_with_timeout(action, logger, S3_METADATA_ATTEMPT_TIMEOUT, op).await
+}
+
+async fn retry_s3_with_timeout<T, E, F, Fut>(
+    action: &str,
+    logger: &Logger,
+    attempt_timeout: Duration,
+    mut op: F,
+) -> Result<T>
+where
+    E: std::fmt::Debug,
+    F: FnMut() -> Fut,
+    Fut: Future<Output = std::result::Result<T, SdkError<E>>>,
+{
+    for attempt in 1..=S3_MAX_ATTEMPTS {
+        match tokio::time::timeout(attempt_timeout, op()).await {
+            Ok(Ok(resp)) => return Ok(resp),
+            Ok(Err(err)) if attempt < S3_MAX_ATTEMPTS && is_retryable_s3_error(&err) => {
+                let delay = retry_backoff(attempt);
+                warn!(
+                    logger,
+                    "transient S3 {} failure (attempt {}/{}); retrying in {}ms: {:?}",
+                    action,
+                    attempt,
+                    S3_MAX_ATTEMPTS,
+                    delay.as_millis(),
+                    err
+                );
+                tokio::time::sleep(delay).await;
+            }
+            Ok(Err(err)) => return Err(s3_error(action, err)),
+            Err(_) if attempt < S3_MAX_ATTEMPTS => {
+                let delay = retry_backoff(attempt);
+                warn!(
+                    logger,
+                    "S3 {} attempt timed out after {:?} (attempt {}/{}); retrying in {}ms",
+                    action,
+                    attempt_timeout,
+                    attempt,
+                    S3_MAX_ATTEMPTS,
+                    delay.as_millis()
+                );
+                tokio::time::sleep(delay).await;
+            }
+            Err(_) => {
+                return Err(s3_error(
+                    action,
+                    format!("timed out after {:?}", attempt_timeout),
+                ));
+            }
+        }
+    }
+    unreachable!("retry loop always returns on final attempt")
 }
 
 #[async_trait]
@@ -208,7 +334,7 @@ impl SnapshotStorage<SnapshotMeta> for S3Backend {
             // millions of objects. Discover those directories using delimiter
             // listings, then scan the independent platform shards in parallel.
             Some("conda") => {
-                let (objects, shards) = self.list_conda_shards(max_keys).await?;
+                let (objects, shards) = self.list_conda_shards(max_keys, &logger).await?;
                 if objects.is_empty() && shards.is_empty() {
                     warn!(
                         logger,
@@ -218,6 +344,17 @@ impl SnapshotStorage<SnapshotMeta> for S3Backend {
                 } else {
                     (objects, shards)
                 }
+            }
+            Some("crates") => {
+                let mut prefix = Vec::with_capacity(64);
+                for ch in ('0'..='9')
+                    .chain('A'..='Z')
+                    .chain('a'..='z')
+                    .chain(['_', '-'])
+                {
+                    prefix.push(format!("/{ch}"));
+                }
+                (vec![], prefix)
             }
             None => (vec![], vec!["".to_string()]),
             Some(other) => {
@@ -237,10 +374,9 @@ impl SnapshotStorage<SnapshotMeta> for S3Backend {
         // PyPI's 256 hash-prefix shards are intentionally scanned at full fan-out.
         // Conda creates several thousand channel/platform/file-prefix shards; cap
         // those at 64 to avoid tripping jCloud's response-throughput guard.
-        let listing_concurrency = if self.config.prefix_hint_mode.as_deref() == Some("conda") {
-            64
-        } else {
-            256
+        let listing_concurrency = match self.config.prefix_hint_mode.as_deref() {
+            Some("conda") | Some("crates") => 64,
+            _ => 256,
         };
 
         // List bucket
@@ -256,24 +392,24 @@ impl SnapshotStorage<SnapshotMeta> for S3Backend {
 
                 async move {
                     let mut snapshot = vec![];
-                    let mut continuation_token = None;
+                    let mut continuation_token: Option<String> = None;
 
                     loop {
-                        let mut req = client
-                            .list_objects_v2()
-                            .bucket(bucket.clone())
-                            .max_keys(max_keys);
-                        if let Some(prefix) = &prefix {
-                            req = req.prefix(prefix);
-                        }
-                        if let Some(continuation_token) = continuation_token.take() {
-                            req = req.continuation_token(continuation_token);
-                        }
-
-                        let resp = req
-                            .send()
-                            .await
-                            .map_err(|err| s3_error("list objects", err))?;
+                        let token_for_page = continuation_token.take();
+                        let resp = retry_s3("list objects", &logger, || {
+                            let mut req = client
+                                .list_objects_v2()
+                                .bucket(bucket.clone())
+                                .max_keys(max_keys);
+                            if let Some(prefix) = &prefix {
+                                req = req.prefix(prefix);
+                            }
+                            if let Some(token) = &token_for_page {
+                                req = req.continuation_token(token.clone());
+                            }
+                            async move { req.send().await }
+                        })
+                        .await?;
 
                         let mut first_key = true;
 
@@ -295,6 +431,7 @@ impl SnapshotStorage<SnapshotMeta> for S3Backend {
                                     snapshot.push(SnapshotMeta {
                                         key,
                                         size: item.size().and_then(|x| u64::try_from(x).ok()),
+                                        md5: parse_single_part_md5_etag(item.e_tag()),
                                         ..Default::default()
                                     });
                                 } else {
@@ -326,16 +463,16 @@ impl SnapshotStorage<SnapshotMeta> for S3Backend {
                     let client = self.client.clone();
                     let progress = progress.clone();
                     let prefix = self.config.prefix.clone();
+                    let logger = logger.clone();
 
                     async move {
                         progress.set_message(&snapshot.key);
-                        let resp = client
-                            .head_object()
-                            .bucket(bucket)
-                            .key(format!("{}/{}", prefix, snapshot.key))
-                            .send()
-                            .await
-                            .map_err(|err| s3_error("head object", err))?;
+                        let key = format!("{}/{}", prefix, snapshot.key);
+                        let resp = retry_s3("head object", &logger, || {
+                            let req = client.head_object().bucket(bucket.clone()).key(key.clone());
+                            async move { req.send().await }
+                        })
+                        .await?;
                         let last_modified = resp
                             .metadata()
                             .and_then(|metadata| metadata.get("clone-last-modified"))
@@ -372,6 +509,180 @@ impl SnapshotStorage<SnapshotMeta> for S3Backend {
         Ok(snapshots)
     }
 
+    async fn snapshot_keys(
+        &mut self,
+        keys: &[String],
+        mission: Mission,
+        config: &SnapshotConfig,
+    ) -> Result<Vec<SnapshotMeta>> {
+        let logger = mission.logger;
+        let progress = mission.progress;
+
+        let key_set: std::collections::HashSet<&str> = keys.iter().map(String::as_str).collect();
+        let mut prefixes: Vec<String> = keys
+            .iter()
+            .map(|k| match k.rsplit_once('/') {
+                Some((dir, _)) => format!("{}/{}/", self.config.prefix, dir),
+                None => format!("{}/", self.config.prefix),
+            })
+            .collect();
+        prefixes.sort();
+        prefixes.dedup();
+
+        info!(
+            logger,
+            "scanning {} S3 prefixes for {} target keys...",
+            prefixes.len(),
+            keys.len()
+        );
+
+        let s3_prefix_base = format!("{}/", self.config.prefix);
+        let max_keys = i32::try_from(self.config.max_keys).unwrap_or(1000);
+        let concurrency = config.concurrent_resolve.clamp(1, 64);
+
+        let mut futures = stream::iter(prefixes)
+            .map(|prefix| {
+                let bucket = self.config.bucket.clone();
+                let client = self.client.clone();
+                let progress = progress.clone();
+                let s3_prefix_base = s3_prefix_base.clone();
+                let logger = logger.clone();
+                async move {
+                    let mut found = Vec::new();
+                    let mut continuation_token: Option<String> = None;
+                    loop {
+                        let token_for_page = continuation_token.take();
+                        let resp = retry_s3("list objects (incremental)", &logger, || {
+                            let mut req = client
+                                .list_objects_v2()
+                                .bucket(bucket.clone())
+                                .prefix(prefix.clone())
+                                .max_keys(max_keys);
+                            if let Some(token) = &token_for_page {
+                                req = req.continuation_token(token.clone());
+                            }
+                            async move { req.send().await }
+                        })
+                        .await?;
+                        for item in resp.contents() {
+                            if let Some(full_key) = item.key()
+                                && let Some(rel_key) = full_key.strip_prefix(&s3_prefix_base)
+                            {
+                                progress.set_message(rel_key);
+                                found.push(SnapshotMeta {
+                                    key: rel_key.to_string(),
+                                    size: item.size().and_then(|x| u64::try_from(x).ok()),
+                                    md5: parse_single_part_md5_etag(item.e_tag()),
+                                    ..Default::default()
+                                });
+                            }
+                        }
+                        if let Some(token) = resp.next_continuation_token() {
+                            continuation_token = Some(token.to_string());
+                        } else {
+                            break;
+                        }
+                    }
+                    Ok::<_, Error>(found)
+                }
+            })
+            .buffer_unordered(concurrency);
+
+        let mut snapshots = Vec::new();
+        while let Some(batch) = futures.next().await {
+            for item in batch? {
+                if key_set.contains(item.key.as_str()) {
+                    snapshots.push(item);
+                }
+            }
+        }
+        progress.finish_with_message("done");
+        Ok(snapshots)
+    }
+
+    async fn snapshot_prefixes(
+        &mut self,
+        prefixes: &[String],
+        mission: Mission,
+        config: &SnapshotConfig,
+    ) -> Result<Vec<SnapshotMeta>> {
+        let logger = mission.logger;
+        let progress = mission.progress;
+
+        let mut s3_prefixes: Vec<String> = prefixes
+            .iter()
+            .filter(|p| !p.is_empty())
+            .map(|p| format!("{}/{}", self.config.prefix, p))
+            .collect();
+        s3_prefixes.sort();
+        s3_prefixes.dedup();
+
+        info!(
+            logger,
+            "scanning {} S3 deletion prefixes...",
+            s3_prefixes.len()
+        );
+
+        let s3_prefix_base = format!("{}/", self.config.prefix);
+        let max_keys = i32::try_from(self.config.max_keys).unwrap_or(1000);
+        let concurrency = config.concurrent_resolve.clamp(1, 64);
+
+        let mut futures = stream::iter(s3_prefixes)
+            .map(|prefix| {
+                let bucket = self.config.bucket.clone();
+                let client = self.client.clone();
+                let progress = progress.clone();
+                let s3_prefix_base = s3_prefix_base.clone();
+                let logger = logger.clone();
+                async move {
+                    let mut found = Vec::new();
+                    let mut continuation_token: Option<String> = None;
+                    loop {
+                        let token_for_page = continuation_token.take();
+                        let resp = retry_s3("list objects (prefix)", &logger, || {
+                            let mut req = client
+                                .list_objects_v2()
+                                .bucket(bucket.clone())
+                                .prefix(prefix.clone())
+                                .max_keys(max_keys);
+                            if let Some(token) = &token_for_page {
+                                req = req.continuation_token(token.clone());
+                            }
+                            async move { req.send().await }
+                        })
+                        .await?;
+                        for item in resp.contents() {
+                            if let Some(full_key) = item.key()
+                                && let Some(rel_key) = full_key.strip_prefix(&s3_prefix_base)
+                            {
+                                progress.set_message(rel_key);
+                                found.push(SnapshotMeta {
+                                    key: rel_key.to_string(),
+                                    size: item.size().and_then(|x| u64::try_from(x).ok()),
+                                    md5: parse_single_part_md5_etag(item.e_tag()),
+                                    ..Default::default()
+                                });
+                            }
+                        }
+                        if let Some(token) = resp.next_continuation_token() {
+                            continuation_token = Some(token.to_string());
+                        } else {
+                            break;
+                        }
+                    }
+                    Ok::<_, Error>(found)
+                }
+            })
+            .buffer_unordered(concurrency);
+
+        let mut snapshots = Vec::new();
+        while let Some(batch) = futures.next().await {
+            snapshots.extend(batch?);
+        }
+        progress.finish_with_message("done");
+        Ok(snapshots)
+    }
+
     fn info(&self) -> String {
         format!("s3 (meta), {:?}", self.config)
     }
@@ -391,6 +702,36 @@ impl SnapshotStorage<SnapshotPath> for S3Backend {
                 .map(|x| SnapshotPath::new(x.key))
                 .collect(),
         )
+    }
+
+    async fn snapshot_keys(
+        &mut self,
+        keys: &[String],
+        mission: Mission,
+        config: &SnapshotConfig,
+    ) -> Result<Vec<SnapshotPath>> {
+        Ok(
+            <Self as SnapshotStorage<SnapshotMeta>>::snapshot_keys(self, keys, mission, config)
+                .await?
+                .into_iter()
+                .map(|x| SnapshotPath::new(x.key))
+                .collect(),
+        )
+    }
+
+    async fn snapshot_prefixes(
+        &mut self,
+        prefixes: &[String],
+        mission: Mission,
+        config: &SnapshotConfig,
+    ) -> Result<Vec<SnapshotPath>> {
+        Ok(<Self as SnapshotStorage<SnapshotMeta>>::snapshot_prefixes(
+            self, prefixes, mission, config,
+        )
+        .await?
+        .into_iter()
+        .map(|x| SnapshotPath::new(x.key))
+        .collect())
     }
 
     fn info(&self) -> String {
@@ -454,49 +795,190 @@ where
             content_type,
         } = byte_stream;
 
-        let body = if let Some(path) = object.path() {
-            S3ByteStream::read_from()
-                .path(path)
-                .build()
-                .await
-                .map_err(|err| s3_error("open upload body", err))?
+        let upload_path = object.path().map(std::path::Path::to_path_buf);
+        let upload_bytes = if upload_path.is_none() {
+            Some(
+                object
+                    .take_bytes()
+                    .ok_or_else(|| Error::PipeError("non-file object has no bytes".to_string()))?,
+            )
         } else {
-            let bytes = object
-                .take_bytes()
-                .ok_or_else(|| Error::PipeError("non-file object has no bytes".to_string()))?;
-            S3ByteStream::from(bytes)
+            None
         };
 
         let mut metadata = self.gen_metadata();
         metadata.insert("clone-last-modified".to_string(), modified_at.to_string());
         metadata.extend(snapshot.s3_meta());
+        let key = format!("{}/{}", self.config.prefix, snapshot.key());
+        let resolved_content_type = content_type.or_else(|| get_mime(snapshot.key()));
 
-        let req = self
-            .client
-            .put_object()
-            .bucket(self.config.bucket.clone())
-            .key(format!("{}/{}", self.config.prefix, snapshot.key()))
-            .body(body)
-            .set_metadata(Some(metadata))
-            .content_length(length as i64)
-            .set_content_type(content_type.or_else(|| get_mime(snapshot.key())));
+        let put_timeout = put_attempt_timeout(length);
+        for attempt in 1..=S3_MAX_ATTEMPTS {
+            let body = if let Some(path) = &upload_path {
+                S3ByteStream::read_from()
+                    .path(path)
+                    .build()
+                    .await
+                    .map_err(|err| s3_error("open upload body", err))?
+            } else {
+                S3ByteStream::from(upload_bytes.as_ref().expect("checked bytes").clone())
+            };
 
-        req.send()
-            .await
-            .map_err(|err| s3_error("put object", err))?;
+            let req = self
+                .client
+                .put_object()
+                .bucket(self.config.bucket.clone())
+                .key(key.clone())
+                .body(body)
+                .set_metadata(Some(metadata.clone()))
+                .content_length(length as i64)
+                .set_content_type(resolved_content_type.clone());
+
+            match tokio::time::timeout(put_timeout, req.send()).await {
+                Ok(Ok(_)) => break,
+                Ok(Err(err)) if attempt < S3_MAX_ATTEMPTS && is_retryable_s3_error(&err) => {
+                    let delay = retry_backoff(attempt);
+                    warn!(
+                        logger,
+                        "transient S3 put object failure for {} (attempt {}/{}); retrying in {}ms: {:?}",
+                        snapshot.key(),
+                        attempt,
+                        S3_MAX_ATTEMPTS,
+                        delay.as_millis(),
+                        err
+                    );
+                    tokio::time::sleep(delay).await;
+                }
+                Ok(Err(err)) => return Err(s3_error("put object", err)),
+                Err(_) if attempt < S3_MAX_ATTEMPTS => {
+                    let delay = retry_backoff(attempt);
+                    warn!(
+                        logger,
+                        "S3 put object timed out for {} after {:?} (attempt {}/{}); retrying in {}ms",
+                        snapshot.key(),
+                        put_timeout,
+                        attempt,
+                        S3_MAX_ATTEMPTS,
+                        delay.as_millis()
+                    );
+                    tokio::time::sleep(delay).await;
+                }
+                Err(_) => {
+                    return Err(s3_error(
+                        "put object",
+                        format!("timed out after {:?}", put_timeout),
+                    ));
+                }
+            }
+        }
         drop(object);
 
         Ok(())
     }
 
-    async fn delete_object(&self, snapshot: &Snapshot, _mission: &Mission) -> Result<()> {
-        self.client
-            .delete_object()
-            .bucket(self.config.bucket.clone())
-            .key(format!("{}/{}", self.config.prefix, snapshot.key()))
-            .send()
-            .await
-            .map_err(|err| s3_error("delete object", err))?;
+    async fn delete_object(&self, snapshot: &Snapshot, mission: &Mission) -> Result<()> {
+        let key = format!("{}/{}", self.config.prefix, snapshot.key());
+        retry_s3("delete object", &mission.logger, || {
+            let req = self
+                .client
+                .delete_object()
+                .bucket(self.config.bucket.clone())
+                .key(key.clone());
+            async move { req.send().await }
+        })
+        .await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retryable_s3_status_codes_include_423_locked_and_transient_errors() {
+        for status in [423, 429, 500, 502, 503, 504] {
+            assert!(
+                is_retryable_s3_status(status),
+                "HTTP {status} should be retryable"
+            );
+        }
+        for status in [200, 400, 403, 404, 409] {
+            assert!(
+                !is_retryable_s3_status(status),
+                "HTTP {status} must not be retried"
+            );
+        }
+    }
+
+    #[test]
+    fn retry_backoff_is_bounded() {
+        for attempt in 1..=10 {
+            let d = retry_backoff(attempt);
+            assert!(d >= Duration::from_millis(S3_BASE_BACKOFF_MS));
+            assert!(d <= Duration::from_millis(S3_MAX_BACKOFF_MS + 250));
+        }
+    }
+
+    #[test]
+    fn parses_single_part_md5_etags_and_ignores_multipart() {
+        assert_eq!(
+            parse_single_part_md5_etag(Some("\"7E01BA5D4A05A6A728A19400AC4646C3\"")),
+            Some("7e01ba5d4a05a6a728a19400ac4646c3".to_string())
+        );
+        assert_eq!(
+            parse_single_part_md5_etag(Some("7e01ba5d4a05a6a728a19400ac4646c3")),
+            Some("7e01ba5d4a05a6a728a19400ac4646c3".to_string())
+        );
+        assert_eq!(
+            parse_single_part_md5_etag(Some("\"7e01ba5d4a05a6a728a19400ac4646c3-2\"")),
+            None
+        );
+        assert_eq!(parse_single_part_md5_etag(None), None);
+    }
+
+    #[test]
+    fn explicit_s3_timeout_config_sets_connect_and_read_timeouts() {
+        let cfg = s3_timeout_config();
+        assert_eq!(cfg.connect_timeout(), Some(S3_CONNECT_TIMEOUT));
+        assert_eq!(cfg.read_timeout(), Some(S3_READ_TIMEOUT));
+        assert_eq!(cfg.operation_attempt_timeout(), None);
+        assert_eq!(cfg.operation_timeout(), None);
+    }
+
+    #[test]
+    fn put_attempt_timeout_scales_for_large_objects() {
+        assert_eq!(put_attempt_timeout(0), Duration::from_secs(300));
+        assert_eq!(
+            put_attempt_timeout(10 * 1024 * 1024),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            put_attempt_timeout(2 * 1024 * 1024 * 1024),
+            Duration::from_secs(8192)
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_s3_with_timeout_recovers_after_hung_attempt() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let logger = slog::Logger::root(slog::Discard, slog::o!());
+        let calls = AtomicUsize::new(0);
+
+        let result =
+            retry_s3_with_timeout("list objects", &logger, Duration::from_millis(25), || {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                    Ok::<_, SdkError<()>>(42usize)
+                }
+            })
+            .await;
+
+        assert_eq!(result.unwrap(), 42);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }

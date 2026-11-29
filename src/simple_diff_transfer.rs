@@ -130,10 +130,56 @@ where
             .snapshot(source_mission, &self.config.snapshot_config)
             .await?;
 
-        let target_snapshot = self
-            .target
-            .snapshot(target_mission, &self.config.snapshot_config)
-            .await?;
+        let is_partial = self.source.is_partial_snapshot();
+        let delete_prefixes = if is_partial && !self.config.no_delete {
+            self.source.incremental_delete_prefixes()
+        } else {
+            vec![]
+        };
+        if is_partial {
+            info!(
+                logger,
+                "source returned partial incremental snapshot ({} objects, {} deletion prefixes); scanning only matching target keys",
+                source_snapshot.len(),
+                delete_prefixes.len()
+            );
+        }
+
+        let target_snapshot = if is_partial {
+            let mut source_keys: Vec<String> =
+                source_snapshot.iter().map(|s| s.key().to_owned()).collect();
+            source_keys.sort();
+            source_keys.dedup();
+            let mut target_items = self
+                .target
+                .snapshot_keys(&source_keys, target_mission, &self.config.snapshot_config)
+                .await?;
+            if !delete_prefixes.is_empty() {
+                let delete_mission = Mission {
+                    client: client.clone(),
+                    progress: ProgressBar::hidden(),
+                    logger: logger.new(o!("task" => "snapshot.target.delete_prefixes")),
+                };
+                let prefix_items = self
+                    .target
+                    .snapshot_prefixes(
+                        &delete_prefixes,
+                        delete_mission,
+                        &self.config.snapshot_config,
+                    )
+                    .await?;
+                target_items.extend(
+                    prefix_items
+                        .into_iter()
+                        .filter(|item| delete_prefixes.iter().any(|p| item.key().starts_with(p))),
+                );
+            }
+            target_items
+        } else {
+            self.target
+                .snapshot(target_mission, &self.config.snapshot_config)
+                .await?
+        };
 
         handle.await.ok();
 
@@ -251,6 +297,14 @@ where
             }
         }
 
+        if is_partial {
+            if delete_prefixes.is_empty() {
+                deletions.clear();
+            } else {
+                deletions.retain(|d| delete_prefixes.iter().any(|p| d.key().starts_with(p)));
+            }
+        }
+
         // sort plan by priority
         updates.sort_by_key(|snapshot| -snapshot.priority());
         deletions.sort_by_key(|snapshot| -snapshot.priority());
@@ -263,6 +317,7 @@ where
         );
 
         if self.config.dry_run {
+            self.source.on_transfer_complete(true).await?;
             return Ok(());
         }
 
@@ -360,7 +415,7 @@ where
             });
         }
 
-        if !self.config.no_delete {
+        if !self.config.no_delete && (!is_partial || !delete_prefixes.is_empty()) {
             info!(logger, "deleting objects");
 
             let deletion_count = deletions.len();
@@ -390,6 +445,8 @@ where
                 });
             }
         }
+
+        source.on_transfer_complete(false).await?;
 
         info!(logger, "transfer complete");
 
@@ -506,5 +563,153 @@ mod tests {
             deleted.lock().unwrap().is_empty(),
             "deletions must be skipped after an update failure"
         );
+    }
+
+    struct PartialSource {
+        keys: Vec<String>,
+        completed: Arc<Mutex<Vec<bool>>>,
+    }
+
+    #[async_trait]
+    impl SnapshotStorage<SnapshotPath> for PartialSource {
+        async fn snapshot(
+            &mut self,
+            _mission: Mission,
+            _config: &SnapshotConfig,
+        ) -> Result<Vec<SnapshotPath>> {
+            Ok(self.keys.iter().cloned().map(SnapshotPath::new).collect())
+        }
+
+        fn is_partial_snapshot(&self) -> bool {
+            true
+        }
+
+        async fn on_transfer_complete(&self, dry_run: bool) -> Result<()> {
+            self.completed.lock().unwrap().push(dry_run);
+            Ok(())
+        }
+
+        fn info(&self) -> String {
+            "partial source".to_string()
+        }
+    }
+
+    #[async_trait]
+    impl SourceStorage<SnapshotPath, ()> for PartialSource {
+        async fn get_object(&self, _snapshot: &SnapshotPath, _mission: &Mission) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    struct ScopedTarget {
+        existing: Vec<String>,
+        full_snapshot_called: Arc<Mutex<bool>>,
+        queried_keys: Arc<Mutex<Vec<String>>>,
+        put: Arc<Mutex<Vec<String>>>,
+        deleted: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl SnapshotStorage<SnapshotPath> for ScopedTarget {
+        async fn snapshot(
+            &mut self,
+            _mission: Mission,
+            _config: &SnapshotConfig,
+        ) -> Result<Vec<SnapshotPath>> {
+            *self.full_snapshot_called.lock().unwrap() = true;
+            Ok(self
+                .existing
+                .iter()
+                .cloned()
+                .map(SnapshotPath::new)
+                .collect())
+        }
+
+        async fn snapshot_keys(
+            &mut self,
+            keys: &[String],
+            _mission: Mission,
+            _config: &SnapshotConfig,
+        ) -> Result<Vec<SnapshotPath>> {
+            *self.queried_keys.lock().unwrap() = keys.to_vec();
+            Ok(self
+                .existing
+                .iter()
+                .filter(|k| keys.contains(*k))
+                .cloned()
+                .map(SnapshotPath::new)
+                .collect())
+        }
+
+        fn info(&self) -> String {
+            "scoped target".to_string()
+        }
+    }
+
+    #[async_trait]
+    impl TargetStorage<SnapshotPath, ()> for ScopedTarget {
+        async fn put_object(
+            &self,
+            snapshot: &SnapshotPath,
+            _item: (),
+            _mission: &Mission,
+        ) -> Result<()> {
+            self.put.lock().unwrap().push(snapshot.key().to_string());
+            Ok(())
+        }
+
+        async fn delete_object(&self, snapshot: &SnapshotPath, _mission: &Mission) -> Result<()> {
+            self.deleted
+                .lock()
+                .unwrap()
+                .push(snapshot.key().to_string());
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_snapshot_uses_scoped_target_scan_and_never_deletes() {
+        unsafe { std::env::set_var("MIRROR_CLONE_SITE", "test.invalid") };
+
+        let completed = Arc::new(Mutex::new(vec![]));
+        let full_snapshot_called = Arc::new(Mutex::new(false));
+        let queried_keys = Arc::new(Mutex::new(vec![]));
+        let put = Arc::new(Mutex::new(vec![]));
+        let deleted = Arc::new(Mutex::new(vec![]));
+
+        let transfer = SimpleDiffTransfer::new(
+            PartialSource {
+                keys: vec!["existing".to_string(), "new".to_string()],
+                completed: completed.clone(),
+            },
+            ScopedTarget {
+                existing: vec!["existing".to_string(), "unrelated_keep".to_string()],
+                full_snapshot_called: full_snapshot_called.clone(),
+                queried_keys: queried_keys.clone(),
+                put: put.clone(),
+                deleted: deleted.clone(),
+            },
+            SimpleDiffTransferConfig {
+                progress: false,
+                concurrent_transfer: 2,
+                no_delete: false,
+                dry_run: false,
+                snapshot_config: SnapshotConfig {
+                    concurrent_resolve: 1,
+                },
+                print_plan: 0,
+                force_all: false,
+            },
+        );
+
+        transfer.transfer().await.unwrap();
+        assert!(!*full_snapshot_called.lock().unwrap());
+        assert_eq!(
+            *queried_keys.lock().unwrap(),
+            vec!["existing".to_string(), "new".to_string()]
+        );
+        assert_eq!(*put.lock().unwrap(), vec!["new".to_string()]);
+        assert!(deleted.lock().unwrap().is_empty());
+        assert_eq!(*completed.lock().unwrap(), vec![false]);
     }
 }

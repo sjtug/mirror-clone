@@ -10,6 +10,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::{StreamExt, stream};
+use md5::{Digest, Md5};
 use pypa_simple::{
     HTML_CONTENT_TYPE, JSON_CONTENT_TYPE, ParsedPage, ProjectIndex, ProjectLink, RenderedIndex,
     UpstreamProject, normalize_name, parse_page, render_project, render_root,
@@ -19,8 +20,9 @@ use slog::{info, warn};
 use structopt::StructOpt;
 use url::Url;
 
-use crate::common::{Mission, SnapshotConfig, SnapshotPath};
+use crate::common::{Mission, SnapshotConfig};
 use crate::error::{Error, Result};
+use crate::metadata::{SnapshotMeta, SnapshotMetaFlag};
 use crate::stream_pipe::{ByteObject, ByteStream};
 use crate::traits::{SnapshotStorage, SourceStorage};
 use crate::utils::{bar, unix_time};
@@ -80,31 +82,37 @@ pub struct SimpleRepository {
 #[derive(Debug, Clone)]
 struct GeneratedObject {
     body: Bytes,
+    md5: String,
     content_type: &'static str,
+    is_root: bool,
 }
 
-/// Shares immutable rendered bodies that appear at multiple object keys.
+/// Shares immutable rendered bodies (and their precomputed MD5 digests) that
+/// appear at multiple object keys.
 ///
 /// Nested repositories commonly repeat the same project index under many
 /// channels, so retaining one allocation per key can make the logical output
 /// size become the process's resident memory.
 #[derive(Debug, Default)]
 struct RenderedBodyPool {
-    bodies: HashMap<Bytes, ()>,
+    bodies: HashMap<Bytes, String>,
     logical_bytes: u64,
     unique_bytes: u64,
 }
 
 impl RenderedBodyPool {
-    fn intern(&mut self, body: String) -> Bytes {
+    fn intern(&mut self, body: String) -> (Bytes, String) {
         let body = Bytes::from(body);
         self.logical_bytes += body.len() as u64;
         match self.bodies.entry(body.clone()) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.key().clone(),
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                (entry.key().clone(), entry.get().clone())
+            }
             std::collections::hash_map::Entry::Vacant(entry) => {
                 self.unique_bytes += body.len() as u64;
-                entry.insert(());
-                body
+                let digest = format!("{:x}", Md5::digest(body.as_ref()));
+                entry.insert(digest.clone());
+                (body, digest)
             }
         }
     }
@@ -214,30 +222,37 @@ fn insert_rendered(
     body_pool: &mut RenderedBodyPool,
     prefix: &str,
     rendered: RenderedIndex,
+    is_root: bool,
 ) {
+    let (html_body, html_md5) = body_pool.intern(rendered.html);
     objects.insert(
         object_key(prefix, "index.v1_html"),
         GeneratedObject {
-            body: body_pool.intern(rendered.html),
+            body: html_body,
+            md5: html_md5,
             content_type: HTML_CONTENT_TYPE,
+            is_root,
         },
     );
+    let (json_body, json_md5) = body_pool.intern(rendered.json);
     objects.insert(
         object_key(prefix, "index.v1_json"),
         GeneratedObject {
-            body: body_pool.intern(rendered.json),
+            body: json_body,
+            md5: json_md5,
             content_type: JSON_CONTENT_TYPE,
+            is_root,
         },
     );
 }
 
 #[async_trait]
-impl SnapshotStorage<SnapshotPath> for SimpleRepository {
+impl SnapshotStorage<SnapshotMeta> for SimpleRepository {
     async fn snapshot(
         &mut self,
         mission: Mission,
         config: &SnapshotConfig,
-    ) -> Result<Vec<SnapshotPath>> {
+    ) -> Result<Vec<SnapshotMeta>> {
         let logger = mission.logger;
         let progress = mission.progress;
         let client = mission.client;
@@ -321,6 +336,7 @@ impl SnapshotStorage<SnapshotPath> for SimpleRepository {
                             render_project(&project).map_err(|error| {
                                 Error::PipeError(format!("failed to render project index: {error}"))
                             })?,
+                            false,
                         );
                         rendered_projects
                             .push(ProjectLink::with_normalized(project.name, normalized));
@@ -352,15 +368,24 @@ impl SnapshotStorage<SnapshotPath> for SimpleRepository {
                 render_root(&rendered_projects).map_err(|error| {
                     Error::PipeError(format!("failed to render repository index: {error}"))
                 })?,
+                true,
             );
         }
 
         let mut snapshot = objects
-            .keys()
-            .cloned()
-            .map(SnapshotPath::force)
+            .iter()
+            .map(|(key, object)| SnapshotMeta {
+                key: key.clone(),
+                size: Some(object.body.len() as u64),
+                md5: Some(object.md5.clone()),
+                flags: SnapshotMetaFlag {
+                    force: false,
+                    force_last: object.is_root,
+                },
+                ..Default::default()
+            })
             .collect::<Vec<_>>();
-        snapshot.sort_by(|a, b| a.0.cmp(&b.0));
+        snapshot.sort_by(|a, b| a.key.cmp(&b.key));
         self.objects = objects;
         progress.finish_with_message("done");
         info!(
@@ -379,10 +404,10 @@ impl SnapshotStorage<SnapshotPath> for SimpleRepository {
 }
 
 #[async_trait]
-impl SourceStorage<SnapshotPath, ByteStream> for SimpleRepository {
-    async fn get_object(&self, snapshot: &SnapshotPath, _mission: &Mission) -> Result<ByteStream> {
-        let object = self.objects.get(&snapshot.0).ok_or_else(|| {
-            Error::PipeError(format!("unknown generated package index: {}", snapshot.0))
+impl SourceStorage<SnapshotMeta, ByteStream> for SimpleRepository {
+    async fn get_object(&self, snapshot: &SnapshotMeta, _mission: &Mission) -> Result<ByteStream> {
+        let object = self.objects.get(&snapshot.key).ok_or_else(|| {
+            Error::PipeError(format!("unknown generated package index: {}", snapshot.key))
         })?;
         Ok(ByteStream {
             object: ByteObject::Bytes(Some(object.body.clone())),
@@ -561,10 +586,26 @@ mod tests {
         server.await.unwrap();
 
         let keys = snapshot
-            .into_iter()
-            .map(|snapshot| snapshot.0)
+            .iter()
+            .map(|item| item.key.clone())
             .collect::<Vec<_>>();
         assert_eq!(keys.len(), 8);
+        assert!(snapshot.iter().all(|item| !item.flags.force));
+        assert!(
+            snapshot
+                .iter()
+                .all(|item| item.md5.as_deref().is_some_and(|m| m.len() == 32))
+        );
+        let root_item = snapshot
+            .iter()
+            .find(|item| item.key == "index.v1_html")
+            .unwrap();
+        assert!(root_item.flags.force_last);
+        let project_item = snapshot
+            .iter()
+            .find(|item| item.key == "torch/index.v1_json")
+            .unwrap();
+        assert!(!project_item.flags.force_last);
         assert!(keys.contains(&"torch/index.v1_json".to_string()));
         assert!(keys.contains(&"cu132/index.v1_html".to_string()));
         assert!(keys.contains(&"cu132/flash-attn/index.v1_json".to_string()));
@@ -647,7 +688,7 @@ mod tests {
 
         let keys = snapshot
             .into_iter()
-            .map(|snapshot| snapshot.0)
+            .map(|snapshot| snapshot.key)
             .collect::<Vec<_>>();
         assert_eq!(
             keys,
