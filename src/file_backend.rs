@@ -12,11 +12,21 @@ use crate::metadata::SnapshotMeta;
 use crate::stream_pipe::ByteStream;
 use crate::traits::{Key, Metadata, SnapshotStorage, TargetStorage};
 
+use std::time::{Duration, UNIX_EPOCH};
+
 use async_trait::async_trait;
-use filetime::FileTime;
 use slog::info;
 use structopt::StructOpt;
 use walkdir::WalkDir;
+
+fn modified_unix_secs(metadata: &std::fs::Metadata) -> u64 {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 #[derive(StructOpt, Debug)]
 pub struct FileBackend {
@@ -58,13 +68,11 @@ impl SnapshotStorage<SnapshotMeta> for FileBackend {
                         Error::StorageError(format!("file backend fails to get metadata {:?}", err))
                     })?;
 
-                    let mtime = FileTime::from_last_modification_time(&metadata);
-
                     progress.set_message(&path);
                     snapshot.push(SnapshotMeta {
                         key: path,
                         size: Some(metadata.len()),
-                        last_modified: Some(mtime.unix_seconds() as u64),
+                        last_modified: Some(modified_unix_secs(&metadata)),
                         ..Default::default()
                     });
                 }
@@ -98,12 +106,11 @@ impl SnapshotStorage<SnapshotMeta> for FileBackend {
                 let full_path = base_path.join(&key);
                 match std::fs::metadata(&full_path) {
                     Ok(metadata) if metadata.is_file() => {
-                        let mtime = FileTime::from_last_modification_time(&metadata);
                         progress.set_message(&key);
                         snapshot.push(SnapshotMeta {
                             key,
                             size: Some(metadata.len()),
-                            last_modified: Some(mtime.unix_seconds() as u64),
+                            last_modified: Some(modified_unix_secs(&metadata)),
                             ..Default::default()
                         });
                     }
@@ -172,12 +179,11 @@ impl SnapshotStorage<SnapshotMeta> for FileBackend {
                                 err
                             ))
                         })?;
-                        let mtime = FileTime::from_last_modification_time(&metadata);
                         progress.set_message(&rel_str);
                         snapshot.push(SnapshotMeta {
                             key: rel_str,
                             size: Some(metadata.len()),
-                            last_modified: Some(mtime.unix_seconds() as u64),
+                            last_modified: Some(modified_unix_secs(&metadata)),
                             ..Default::default()
                         });
                     }
@@ -216,7 +222,11 @@ impl<Snapshot: Key + Metadata> TargetStorage<Snapshot, ByteStream> for FileBacke
             tokio::fs::write(&target, bytes).await?;
         }
         if let Some(last_modified) = snapshot.last_modified() {
-            filetime::set_file_mtime(&target, FileTime::from_unix_time(last_modified as i64, 0))?;
+            let mtime = UNIX_EPOCH + Duration::from_secs(last_modified);
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&target)?
+                .set_modified(mtime)?;
         }
         Ok(())
     }
