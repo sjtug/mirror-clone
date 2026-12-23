@@ -45,6 +45,12 @@ pub trait SnapshotStorage<SnapshotItem>: Send + Sync + 'static {
         vec![]
     }
 
+    /// Whether an object that vanishes upstream (HTTP 404/410) between snapshot
+    /// and download may be skipped without failing the transfer.
+    fn allow_missing_on_get(&self, _key: &str) -> bool {
+        false
+    }
+
     /// Invoked after all planned updates (and deletions, if enabled) complete
     /// with zero errors.
     async fn on_transfer_complete(&self, _dry_run: bool) -> Result<()> {

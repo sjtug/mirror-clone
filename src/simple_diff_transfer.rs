@@ -343,6 +343,20 @@ where
                         let source_object =
                             match source.get_object(&snapshot, &source_mission).await {
                                 Ok(source_object) => source_object,
+                                Err(Error::HTTPError(status))
+                                    if matches!(
+                                        status,
+                                        reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::GONE
+                                    ) && source.allow_missing_on_get(snapshot.key()) =>
+                                {
+                                    warn!(
+                                        target_mission.logger,
+                                        "skipping vanished upstream object {} ({})",
+                                        snapshot.key(),
+                                        status
+                                    );
+                                    return Ok(());
+                                }
                                 Err(err) => {
                                     warn!(
                                         target_mission.logger,
@@ -708,5 +722,112 @@ mod tests {
         assert_eq!(*put.lock().unwrap(), vec!["new".to_string()]);
         assert!(deleted.lock().unwrap().is_empty());
         assert_eq!(*completed.lock().unwrap(), vec![false]);
+    }
+
+    struct VanishingSource {
+        keys: Vec<String>,
+        vanished: Vec<String>,
+        allow_prefix: &'static str,
+    }
+
+    #[async_trait]
+    impl SnapshotStorage<SnapshotPath> for VanishingSource {
+        async fn snapshot(
+            &mut self,
+            _mission: Mission,
+            _config: &SnapshotConfig,
+        ) -> Result<Vec<SnapshotPath>> {
+            Ok(self.keys.iter().cloned().map(SnapshotPath::new).collect())
+        }
+
+        fn is_partial_snapshot(&self) -> bool {
+            true
+        }
+
+        fn allow_missing_on_get(&self, key: &str) -> bool {
+            key.starts_with(self.allow_prefix)
+        }
+
+        fn info(&self) -> String {
+            "vanishing source".to_string()
+        }
+    }
+
+    #[async_trait]
+    impl SourceStorage<SnapshotPath, ()> for VanishingSource {
+        async fn get_object(&self, snapshot: &SnapshotPath, _mission: &Mission) -> Result<()> {
+            if self.vanished.iter().any(|k| k == snapshot.key()) {
+                Err(Error::HTTPError(reqwest::StatusCode::NOT_FOUND))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn skips_vanished_404_only_when_allowed_by_source() {
+        let put = Arc::new(Mutex::new(vec![]));
+        let transfer = SimpleDiffTransfer::new(
+            VanishingSource {
+                keys: vec!["deltas/aa/0".to_string(), "objects/bb/ok".to_string()],
+                vanished: vec!["deltas/aa/0".to_string()],
+                allow_prefix: "deltas/",
+            },
+            ScopedTarget {
+                existing: vec![],
+                full_snapshot_called: Arc::new(Mutex::new(false)),
+                queried_keys: Arc::new(Mutex::new(vec![])),
+                put: put.clone(),
+                deleted: Arc::new(Mutex::new(vec![])),
+            },
+            SimpleDiffTransferConfig {
+                progress: false,
+                concurrent_transfer: 2,
+                no_delete: true,
+                dry_run: false,
+                snapshot_config: SnapshotConfig {
+                    concurrent_resolve: 1,
+                },
+                print_plan: 0,
+                force_all: false,
+            },
+        );
+        transfer.transfer().await.unwrap();
+        assert_eq!(*put.lock().unwrap(), vec!["objects/bb/ok".to_string()]);
+
+        // A vanished object outside allow_prefix must still fail the transfer.
+        let transfer_fail = SimpleDiffTransfer::new(
+            VanishingSource {
+                keys: vec!["objects/bb/missing".to_string()],
+                vanished: vec!["objects/bb/missing".to_string()],
+                allow_prefix: "deltas/",
+            },
+            ScopedTarget {
+                existing: vec![],
+                full_snapshot_called: Arc::new(Mutex::new(false)),
+                queried_keys: Arc::new(Mutex::new(vec![])),
+                put: Arc::new(Mutex::new(vec![])),
+                deleted: Arc::new(Mutex::new(vec![])),
+            },
+            SimpleDiffTransferConfig {
+                progress: false,
+                concurrent_transfer: 2,
+                no_delete: true,
+                dry_run: false,
+                snapshot_config: SnapshotConfig {
+                    concurrent_resolve: 1,
+                },
+                print_plan: 0,
+                force_all: false,
+            },
+        );
+        assert!(matches!(
+            transfer_fail.transfer().await,
+            Err(Error::TransferError {
+                operation: "update",
+                failed: 1,
+                attempted: 1,
+            })
+        ));
     }
 }
