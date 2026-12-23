@@ -252,6 +252,10 @@ where
         self.source.allow_missing_on_get(key)
     }
 
+    fn max_skipped_checksum_mismatches(&self) -> usize {
+        self.source.max_skipped_checksum_mismatches()
+    }
+
     async fn on_transfer_complete(&self, dry_run: bool) -> Result<()> {
         self.source.on_transfer_complete(dry_run).await
     }
@@ -288,6 +292,10 @@ where
 
     fn allow_missing_on_get(&self, key: &str) -> bool {
         self.source.allow_missing_on_get(key)
+    }
+
+    fn max_skipped_checksum_mismatches(&self) -> usize {
+        self.source.max_skipped_checksum_mismatches()
     }
 
     async fn on_transfer_complete(&self, dry_run: bool) -> Result<()> {
