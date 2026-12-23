@@ -91,6 +91,7 @@ where
         let client = ClientBuilder::new()
             .user_agent(crate::utils::user_agent())
             .connect_timeout(Duration::from_secs(10))
+            .http2_adaptive_window(true)
             .build()?;
         info!(logger, "using simple diff transfer"; "config" => format!("{:?}", self.config));
         info!(logger, "begin transfer"; "source" => self.source.info(), "target" => self.target.info());
