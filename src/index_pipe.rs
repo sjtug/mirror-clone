@@ -2,13 +2,14 @@
 
 use crate::common::{Mission, SnapshotConfig, SnapshotPath};
 use crate::error::Result;
-use crate::metadata::SnapshotMeta;
+use crate::metadata::{SnapshotMeta, SnapshotMetaFlag};
 use crate::stream_pipe::{ByteObject, ByteStream};
 use crate::traits::{Key, SnapshotStorage, SourceStorage};
 use crate::utils::{hash_string, unix_time};
 
 use async_trait::async_trait;
 use itertools::Itertools;
+use md5::{Digest, Md5};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use tokio::io::{AsyncSeekExt, AsyncWriteExt, BufWriter};
@@ -156,15 +157,11 @@ impl Index {
             </tbody>
         </table>
         <p class="small text-muted">该页面由 mirror-clone 自动生成。<a href="https://github.com/sjtug/mirror-clone">mirror-clone</a> 是 SJTUG 用于将软件源同步到对象存储的工具。</p>
-        <p class="small text-muted">生成于 {}</p>
     </div>
 </body>
 
 </html>"#,
-                title,
-                navbar,
-                data,
-                chrono::Local::now().to_rfc2822()
+                title, navbar, data
             )
         } else if let Some((parent, rest)) = prefix.split_once('/') {
             let mut breadcrumb = breadcrumb.to_vec();
@@ -205,6 +202,24 @@ impl<Source> IndexPipe<Source> {
         snapshot.dedup();
         self.index = generate_index(&snapshot, self.max_depth);
         self.index.snapshot("", LIST_URL)
+    }
+
+    fn index_meta(&self, key: String) -> SnapshotMeta {
+        let prefix = key.strip_suffix(LIST_URL).expect("generated index key");
+        let content = self.index.index_for(prefix, &[&self.base_path], LIST_URL);
+        let bytes = content.as_bytes();
+        let md5 = format!("{:x}", Md5::digest(bytes));
+        SnapshotMeta {
+            key,
+            size: Some(bytes.len() as u64),
+            md5: Some(md5),
+            flags: SnapshotMetaFlag {
+                force: false,
+                force_without_md5: true,
+                force_last: true,
+            },
+            ..Default::default()
+        }
     }
 }
 
@@ -259,7 +274,7 @@ where
         let mut snapshot = self.source.snapshot(mission, config).await?;
         let index_keys =
             self.snapshot_index_keys(snapshot.iter().map(|x| x.key().to_owned()).collect());
-        snapshot.extend(index_keys.into_iter().map(SnapshotMeta::force));
+        snapshot.extend(index_keys.into_iter().map(|key| self.index_meta(key)));
         Ok(snapshot)
     }
 
@@ -388,5 +403,38 @@ mod tests {
             index.snapshot("", "list.html"),
             vec!["list.html", "c/list.html", "c/a/list.html"]
         );
+    }
+
+    #[test]
+    fn deterministic_index_meta_skips_unchanged_s3_uploads() {
+        use crate::traits::{Diff, Metadata};
+
+        let mut pipe_a: IndexPipe<()> =
+            IndexPipe::new((), "/tmp".into(), "flutter_infra".into(), 999);
+        let keys_a = pipe_a.snapshot_index_keys(vec!["releases/a.tar.xz".into()]);
+        let meta_a = pipe_a.index_meta(keys_a[1].clone());
+        assert_eq!(meta_a.priority(), -1);
+        assert!(!meta_a.flags.force);
+
+        let s3_existing = SnapshotMeta {
+            key: meta_a.key.clone(),
+            size: meta_a.size,
+            md5: meta_a.md5.clone(),
+            ..Default::default()
+        };
+        assert!(!meta_a.diff(&s3_existing));
+
+        let mut pipe_b: IndexPipe<()> =
+            IndexPipe::new((), "/tmp".into(), "flutter_infra".into(), 999);
+        // A same-length rename cannot be detected by size alone.
+        let keys_b = pipe_b.snapshot_index_keys(vec!["releases/b.tar.xz".into()]);
+        let meta_b = pipe_b.index_meta(keys_b[1].clone());
+        assert_eq!(meta_a.size, meta_b.size);
+        assert!(meta_b.diff(&s3_existing));
+        let size_only = SnapshotMeta {
+            md5: None,
+            ..s3_existing
+        };
+        assert!(meta_b.diff(&size_only));
     }
 }

@@ -381,6 +381,7 @@ impl SnapshotStorage<SnapshotMeta> for SimpleRepository {
                 flags: SnapshotMetaFlag {
                     force: false,
                     force_last: object.is_root,
+                    ..Default::default()
                 },
                 ..Default::default()
             })
