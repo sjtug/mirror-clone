@@ -700,10 +700,9 @@ fn select_commits_for_arch(
 ) -> BTreeSet<String> {
     let mut selected_refs = HashSet::new();
 
-    for meta_ref in [format!("appstream2/{arch}"), format!("appstream/{arch}")] {
-        if ref_map.contains_key(&meta_ref) {
-            selected_refs.insert(meta_ref);
-        }
+    let appstream2_ref = format!("appstream2/{arch}");
+    if ref_map.contains_key(&appstream2_ref) {
+        selected_refs.insert(appstream2_ref);
     }
 
     let gl_prefix = format!("runtime/org.freedesktop.Platform.GL.default/{arch}/");
@@ -955,6 +954,10 @@ impl SnapshotStorage<SnapshotPath> for Flathub {
         true
     }
 
+    fn allow_missing_on_get(&self, key: &str) -> bool {
+        key.starts_with("deltas/") || key.starts_with("delta-indexes/")
+    }
+
     fn info(&self) -> String {
         format!("flathub, {:?}", self)
     }
@@ -1101,7 +1104,8 @@ mod tests {
     fn test_parse_subsummary_and_select_commits() {
         let app_csum = [0x11_u8; 32];
         let rt_csum = [0x22_u8; 32];
-        let appstream_csum = [0x33_u8; 32];
+        let appstream2_csum = [0x33_u8; 32];
+        let legacy_appstream_csum = [0x44_u8; 32];
 
         let make_ref_entry = |ref_name: &str, csum: &[u8; 32], ini_opt: Option<&str>| -> Vec<u8> {
             let asv = if let Some(ini) = ini_opt {
@@ -1131,7 +1135,8 @@ mod tests {
 
         let refs_array = encode_var_array(
             &[
-                make_ref_entry("appstream2/x86_64", &appstream_csum, None),
+                make_ref_entry("appstream/x86_64", &legacy_appstream_csum, None),
+                make_ref_entry("appstream2/x86_64", &appstream2_csum, None),
                 make_ref_entry(
                     "app/org.example.App/x86_64/stable",
                     &app_csum,
@@ -1147,7 +1152,7 @@ mod tests {
         push_le_offset(&mut sub, refs_end, w);
 
         let ref_map = parse_subsummary(&sub).unwrap();
-        assert_eq!(ref_map.len(), 3);
+        assert_eq!(ref_map.len(), 4);
         assert_eq!(
             ref_map["app/org.example.App/x86_64/stable"]
                 .runtime
@@ -1158,7 +1163,24 @@ mod tests {
         let commits = select_commits_for_arch(&ref_map, "x86_64", &["org.example.App".to_string()]);
         assert!(commits.contains(&hex_encode(&app_csum)));
         assert!(commits.contains(&hex_encode(&rt_csum)));
-        assert!(commits.contains(&hex_encode(&appstream_csum)));
+        assert!(commits.contains(&hex_encode(&appstream2_csum)));
+        assert!(!commits.contains(&hex_encode(&legacy_appstream_csum)));
+    }
+
+    #[test]
+    fn test_allow_missing_on_get_only_for_static_deltas() {
+        let flathub = Flathub {
+            repo_base: "https://dl.flathub.org/repo".to_string(),
+            popular_api_url: "https://flathub.org/api/v2/collection/popular".to_string(),
+            top_packages_limit: 100,
+            arches: "x86_64".to_string(),
+            include_incremental_deltas: false,
+        };
+        assert!(flathub.allow_missing_on_get("deltas/rR/abc/0"));
+        assert!(flathub.allow_missing_on_get("deltas/rR/abc/superblock"));
+        assert!(flathub.allow_missing_on_get("delta-indexes/rR/abc.index"));
+        assert!(!flathub.allow_missing_on_get("objects/ad/1234.commit"));
+        assert!(!flathub.allow_missing_on_get("summaries/abc.gz"));
     }
 
     #[test]
