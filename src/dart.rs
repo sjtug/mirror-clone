@@ -478,6 +478,12 @@ pub struct Dart {
         help = "Force a full crawl even if --state-file has a fresh watermark"
     )]
     pub force_full: bool,
+    #[structopt(
+        long,
+        default_value = "5",
+        help = "Maximum number of confirmed upstream archive_sha256 mismatches to skip without failing the sync (0 fails on any mismatch)"
+    )]
+    pub max_checksum_mismatch_skips: usize,
     #[structopt(skip)]
     partial_snapshot: Arc<AtomicBool>,
     #[structopt(skip)]
@@ -889,6 +895,14 @@ impl SnapshotStorage<SnapshotMeta> for Dart {
         self.delete_prefixes.lock().unwrap().clone()
     }
 
+    fn allow_missing_on_get(&self, key: &str) -> bool {
+        key.starts_with("packages/") && key.contains("/versions/") && key.ends_with(".tar.gz")
+    }
+
+    fn max_skipped_checksum_mismatches(&self) -> usize {
+        self.max_checksum_mismatch_skips
+    }
+
     async fn on_transfer_complete(&self, dry_run: bool) -> Result<()> {
         if dry_run {
             return Ok(());
@@ -1193,6 +1207,7 @@ mod tests {
             incremental_overlap_secs: 3600,
             max_incremental_pages: 10,
             force_full: false,
+            max_checksum_mismatch_skips: 0,
             partial_snapshot: Arc::new(AtomicBool::new(false)),
             pending_state: Arc::new(Mutex::new(None)),
             pending_compact: Arc::new(Mutex::new(None)),
@@ -1316,6 +1331,7 @@ mod tests {
             incremental_overlap_secs: 3600,
             max_incremental_pages: 10,
             force_full: false,
+            max_checksum_mismatch_skips: 0,
             partial_snapshot: Arc::new(AtomicBool::new(false)),
             pending_state: Arc::new(Mutex::new(None)),
             pending_compact: Arc::new(Mutex::new(None)),
@@ -1461,6 +1477,7 @@ mod tests {
             incremental_overlap_secs: 3600,
             max_incremental_pages: 1, // page 1 still has recent_ts >= cutoff and next_url != None -> overflow!
             force_full: false,
+            max_checksum_mismatch_skips: 0,
             partial_snapshot: Arc::new(AtomicBool::new(false)),
             pending_state: Arc::new(Mutex::new(None)),
             pending_compact: Arc::new(Mutex::new(None)),
@@ -1578,6 +1595,7 @@ mod tests {
             incremental_overlap_secs: 3600,
             max_incremental_pages: 10,
             force_full: false,
+            max_checksum_mismatch_skips: 0,
             partial_snapshot: Arc::new(AtomicBool::new(false)),
             pending_state: Arc::new(Mutex::new(None)),
             pending_compact: Arc::new(Mutex::new(None)),
@@ -1768,6 +1786,7 @@ mod tests {
             incremental_overlap_secs: 3600,
             max_incremental_pages: 10,
             force_full: false,
+            max_checksum_mismatch_skips: 0,
             partial_snapshot: Arc::new(AtomicBool::new(false)),
             pending_state: Arc::new(Mutex::new(None)),
             pending_compact: Arc::new(Mutex::new(None)),
@@ -1840,5 +1859,188 @@ mod tests {
         assert!(is_safe_compact_diff(&prev, &small_drop));
         assert!(!is_safe_compact_diff(&prev, &massive_drop));
         assert!(!is_safe_compact_diff(&prev, &BTreeSet::new()));
+    }
+
+    #[test]
+    fn archive_skip_policy_is_scoped_and_configurable() {
+        let dart = Dart::from_iter(["dart-pub"]);
+        assert_eq!(dart.max_skipped_checksum_mismatches(), 5);
+        assert!(dart.allow_missing_on_get("packages/example/versions/1.0.0.tar.gz"));
+        assert!(!dart.allow_missing_on_get("packages/example/mirror_clone_list.html"));
+        assert!(!dart.allow_missing_on_get("api/packages/example"));
+        let strict = Dart::from_iter(["dart-pub", "--max-checksum-mismatch-skips", "0"]);
+        assert_eq!(strict.max_skipped_checksum_mismatches(), 0);
+    }
+
+    #[tokio::test]
+    async fn confirmed_upstream_checksum_mismatch_is_skipped_and_advances_state() {
+        let now = Utc::now();
+        let recent_ts = (now - chrono::Duration::minutes(5)).to_rfc3339();
+        let saved_watermark = (now - chrono::Duration::hours(2)).timestamp();
+
+        let good_tar = b"good-package-archive-bytes";
+        let good_sha = sha256_hex(good_tar);
+        let expected_race_sha = sha256_hex(b"race-canary-A");
+
+        let compact_json = serde_json::json!({
+            "packages": ["good_pkg", "race_canary_pkg"],
+            "nextUrl": null
+        })
+        .to_string();
+
+        let mut routes = HashMap::new();
+        routes.insert(
+            "/api/packages?compact=1".to_string(),
+            (
+                200,
+                gzip_bytes(compact_json.as_bytes()),
+                Some("gzip".into()),
+            ),
+        );
+        routes.insert(
+            "/api/packages".to_string(),
+            (
+                200,
+                serde_json::json!({
+                    "packages": [{"name": "good_pkg"}, {"name": "race_canary_pkg"}],
+                    "next_url": null
+                })
+                .to_string()
+                .into_bytes(),
+                None,
+            ),
+        );
+        routes.insert(
+            "/api/packages/good_pkg".to_string(),
+            (
+                200,
+                serde_json::json!({
+                    "name": "good_pkg",
+                    "versions": [{
+                        "version": "1.0.0",
+                        "archive_url": "https://pub.dev/api/archives/good_pkg-1.0.0.tar.gz",
+                        "archive_sha256": good_sha,
+                        "published": recent_ts
+                    }]
+                })
+                .to_string()
+                .into_bytes(),
+                None,
+            ),
+        );
+        routes.insert(
+            "/api/packages/race_canary_pkg".to_string(),
+            (
+                200,
+                serde_json::json!({
+                    "name": "race_canary_pkg",
+                    "versions": [{
+                        "version": "0.0.1",
+                        "archive_url": "https://pub.dev/api/archives/race_canary_pkg-0.0.1.tar.gz",
+                        "archive_sha256": expected_race_sha,
+                        "published": recent_ts
+                    }]
+                })
+                .to_string()
+                .into_bytes(),
+                None,
+            ),
+        );
+        routes.insert(
+            "/api/archives/good_pkg-1.0.0.tar.gz".to_string(),
+            (200, good_tar.to_vec(), None),
+        );
+        routes.insert(
+            "/api/archives/race_canary_pkg-0.0.1.tar.gz".to_string(),
+            (200, b"race-canary-B".to_vec(), None),
+        );
+
+        let (base_url, hits) = spawn_mock_pub_server(routes).await;
+
+        let root = make_temp_dir("race-skip");
+        let base_dir = root.join("mirror");
+        let buf_dir = root.join("buffer");
+        std::fs::create_dir_all(&base_dir).unwrap();
+        std::fs::create_dir_all(&buf_dir).unwrap();
+
+        let state_path = buf_dir.join("state.json");
+        save_state_atomic(
+            &state_path,
+            &DartSyncState {
+                version: STATE_VERSION,
+                last_sync_unix: saved_watermark,
+                last_full_sync_unix: saved_watermark,
+            },
+        )
+        .unwrap();
+
+        let dart = Dart {
+            base: base_url.clone(),
+            api_base: base_url,
+            debug: false,
+            state_file: Some(state_path.to_string_lossy().into_owned()),
+            compact_cache_file: None,
+            full_sync_interval_days: 30,
+            incremental_overlap_secs: 3600,
+            max_incremental_pages: 10,
+            force_full: false,
+            max_checksum_mismatch_skips: 5,
+            partial_snapshot: Arc::new(AtomicBool::new(false)),
+            pending_state: Arc::new(Mutex::new(None)),
+            pending_compact: Arc::new(Mutex::new(None)),
+            delete_prefixes: Arc::new(Mutex::new(Vec::new())),
+        };
+
+        let source = ChecksumPipe::new(ByteStreamPipe::new(
+            dart,
+            buf_dir.to_string_lossy().into_owned(),
+            false,
+        ));
+        let target = FileBackend::new(base_dir.to_string_lossy().into_owned());
+        let transfer = SimpleDiffTransfer::new(
+            source,
+            target,
+            SimpleDiffTransferConfig {
+                progress: false,
+                concurrent_transfer: 2,
+                no_delete: false,
+                dry_run: false,
+                snapshot_config: SnapshotConfig {
+                    concurrent_resolve: 4,
+                },
+                print_plan: 10,
+                force_all: false,
+            },
+        );
+
+        transfer.transfer().await.unwrap();
+
+        assert_eq!(
+            std::fs::read(base_dir.join("packages/good_pkg/versions/1.0.0.tar.gz")).unwrap(),
+            good_tar
+        );
+        assert!(
+            !base_dir
+                .join("packages/race_canary_pkg/versions/0.0.1.tar.gz")
+                .exists(),
+            "mismatched archive must never be written to mirror target"
+        );
+        let race_hits = hits
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.as_str() == "/api/archives/race_canary_pkg-0.0.1.tar.gz")
+            .count();
+        assert_eq!(
+            race_hits, 2,
+            "mismatched archive should be re-fetched once to confirm deterministic upstream discrepancy"
+        );
+
+        let state_after: DartSyncState =
+            serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+        assert!(state_after.last_sync_unix > saved_watermark);
+        assert!(buf_dir.join("compact.json").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

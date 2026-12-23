@@ -51,6 +51,18 @@ pub trait SnapshotStorage<SnapshotItem>: Send + Sync + 'static {
         false
     }
 
+    /// Maximum number of repeated checksum mismatches (`Error::ChecksumError`)
+    /// that may be skipped without failing the transfer.
+    ///
+    /// Returning `0` (the default) treats every checksum mismatch as fatal.
+    /// Returning `> 0` permits `SimpleDiffTransfer` to re-fetch a mismatched
+    /// object once; if the re-fetch reproduces the exact same mismatched digest
+    /// for the same method and expectation, skip the object without writing it.
+    /// Exceeding this budget fails the run before deletion and state updates.
+    fn max_skipped_checksum_mismatches(&self) -> usize {
+        0
+    }
+
     /// Invoked after all planned updates (and deletions, if enabled) complete
     /// with zero errors.
     async fn on_transfer_complete(&self, _dry_run: bool) -> Result<()> {
