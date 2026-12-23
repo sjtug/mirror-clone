@@ -1061,8 +1061,6 @@ mod tests {
 
     #[tokio::test]
     async fn incremental_sync_stops_at_watermark_preserves_existing_and_verifies_sha256() {
-        unsafe { std::env::set_var("MIRROR_CLONE_SITE", "test.invalid") };
-
         let now = Utc::now();
         let recent_ts = (now - chrono::Duration::minutes(10)).to_rfc3339();
         let old_ts = (now - chrono::Duration::hours(24)).to_rfc3339();
@@ -1254,8 +1252,6 @@ mod tests {
 
     #[tokio::test]
     async fn full_sync_uses_compact_gzip_and_writes_state() {
-        unsafe { std::env::set_var("MIRROR_CLONE_SITE", "test.invalid") };
-
         let tar = b"compact-seeded-tar";
         let sha = sha256_hex(tar);
         let compact_json = serde_json::json!({
@@ -1381,8 +1377,6 @@ mod tests {
 
     #[tokio::test]
     async fn incremental_overflow_falls_back_to_full_sync() {
-        unsafe { std::env::set_var("MIRROR_CLONE_SITE", "test.invalid") };
-
         let now = Utc::now();
         let recent_ts = (now - chrono::Duration::minutes(5)).to_rfc3339();
         let saved_watermark = (now - chrono::Duration::hours(2)).timestamp();
@@ -1513,8 +1507,6 @@ mod tests {
 
     #[tokio::test]
     async fn checksum_mismatch_fails_transfer_and_does_not_advance_state() {
-        unsafe { std::env::set_var("MIRROR_CLONE_SITE", "test.invalid") };
-
         let now = Utc::now();
         let recent_ts = (now - chrono::Duration::minutes(5)).to_rfc3339();
         let saved_watermark = (now - chrono::Duration::hours(2)).timestamp();
@@ -1638,8 +1630,6 @@ mod tests {
 
     #[tokio::test]
     async fn compact_diff_adds_unseen_packages_and_prunes_removed_packages() {
-        unsafe { std::env::set_var("MIRROR_CLONE_SITE", "test.invalid") };
-
         let now = Utc::now();
         let old_ts = (now - chrono::Duration::hours(24)).to_rfc3339();
         let saved_watermark = (now - chrono::Duration::hours(2)).timestamp();
