@@ -76,11 +76,11 @@ pub fn snapshot_string_to_meta(snapshot: Vec<String>) -> Vec<SnapshotMeta> {
 }
 
 pub fn user_agent() -> String {
-    format!(
-        "mirror-clone / {} ({})",
-        env!("CARGO_PKG_VERSION"),
-        std::env::var("MIRROR_CLONE_SITE").expect("No MIRROR_CLONE_SITE env variable")
-    )
+    #[cfg(not(test))]
+    let site = std::env::var("MIRROR_CLONE_SITE").expect("No MIRROR_CLONE_SITE env variable");
+    #[cfg(test)]
+    let site = "test.invalid";
+    format!("mirror-clone / {} ({site})", env!("CARGO_PKG_VERSION"))
 }
 
 pub fn generate_s3_url_encode_map() -> Vec<(&'static str, &'static str)> {

@@ -530,8 +530,6 @@ mod tests {
     async fn failed_update_fails_transfer_and_skips_deletion() {
         // This test is the only transfer test that mutates this process-wide value,
         // and it leaves the value installed for the rest of the test process.
-        unsafe { std::env::set_var("MIRROR_CLONE_SITE", "test.invalid") };
-
         let deleted = Arc::new(Mutex::new(vec![]));
         let transfer = SimpleDiffTransfer::new(
             FailingSource,
@@ -670,8 +668,6 @@ mod tests {
 
     #[tokio::test]
     async fn partial_snapshot_uses_scoped_target_scan_and_never_deletes() {
-        unsafe { std::env::set_var("MIRROR_CLONE_SITE", "test.invalid") };
-
         let completed = Arc::new(Mutex::new(vec![]));
         let full_snapshot_called = Arc::new(Mutex::new(false));
         let queried_keys = Arc::new(Mutex::new(vec![]));
