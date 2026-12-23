@@ -8,6 +8,8 @@ use crate::traits::{Diff, Key, Metadata, SnapshotStorage};
 pub struct SnapshotMetaFlag {
     pub force: bool,
     pub force_last: bool,
+    /// Regenerate even a same-size object if the target cannot supply a comparable ETag.
+    pub force_without_md5: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -34,6 +36,7 @@ impl SnapshotMeta {
             flags: SnapshotMetaFlag {
                 force: true,
                 force_last: true,
+                ..Default::default()
             },
             ..Default::default()
         }
@@ -95,6 +98,9 @@ impl Diff for SnapshotMeta {
             return true;
         }
         if !compare_option(&self.checksum, &other.checksum) {
+            return true;
+        }
+        if self.flags.force_without_md5 && other.md5.is_none() {
             return true;
         }
         if !compare_option(&self.md5, &other.md5) {
